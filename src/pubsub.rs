@@ -506,6 +506,16 @@ impl Hub {
         }
     }
 
+    pub fn subscription_counts(&self, id: u64) -> (usize, usize) {
+        self.listeners
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map_or((0, 0), |listener| {
+                (listener.channels.len(), listener.patterns.len())
+            })
+    }
+
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> usize {
         let direct: Arc<[u8]> = Arc::from(message_reply(b"message", &[channel, message]));
         let mut listeners = self.listeners.lock().unwrap();

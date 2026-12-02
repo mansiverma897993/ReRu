@@ -6,9 +6,169 @@ mod client;
 mod common;
 use client::{array, integer, ok, queued, Client, Reply};
 use common::Server;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 fn bulk(bytes: &[u8]) -> Reply {
     Reply::Bulk(Some(bytes.to_vec()))
+}
+
+fn list_reply(client: &mut Client, args: &[&[u8]]) -> Vec<u8> {
+    let mut command = vec![b"CLIENT".as_slice(), b"LIST"];
+    command.extend_from_slice(args);
+    let Reply::Bulk(Some(payload)) = client.call(&command) else {
+        panic!("expected CLIENT LIST bulk string");
+    };
+    payload
+}
+
+fn client_rows(payload: &[u8]) -> Vec<HashMap<&str, &str>> {
+    assert!(payload.is_empty() || payload.ends_with(b"\n"));
+    std::str::from_utf8(payload)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let fields: HashMap<_, _> = line
+                .split(' ')
+                .map(|field| field.split_once('=').unwrap())
+                .collect();
+            assert_eq!(fields.len(), 13, "{line}");
+            fields
+        })
+        .collect()
+}
+
+fn client_id_string(client: &mut Client) -> String {
+    let Reply::Integer(id) = client.call(&[b"CLIENT", b"ID"]) else {
+        panic!("expected client ID");
+    };
+    id.to_string()
+}
+
+#[test]
+fn client_list_reports_names_activity_and_transaction_state() {
+    let server = Server::start();
+    let mut control = Client::new(&server);
+    let mut first = Client::new(&server);
+    let mut second = Client::new(&server);
+    let first_id = client_id_string(&mut first);
+    let second_id = client_id_string(&mut second);
+    assert_eq!(first.call(&[b"CLIENT", b"SETNAME", b"alpha"]), ok());
+    assert_eq!(second.call(&[b"CLIENT", b"SETNAME", b"beta"]), ok());
+    assert_eq!(second.call(&[b"MULTI"]), ok());
+    assert_eq!(second.call(&[b"SET", b"key", b"value"]), queued());
+
+    let payload = list_reply(&mut control, &[]);
+    let rows = client_rows(&payload);
+    let alpha = rows.iter().find(|row| row["id"] == first_id).unwrap();
+    let beta = rows.iter().find(|row| row["id"] == second_id).unwrap();
+    assert_eq!(
+        (alpha["name"], alpha["cmd"], alpha["multi"]),
+        ("alpha", "client|setname", "-1")
+    );
+    assert_eq!(
+        (beta["name"], beta["cmd"], beta["multi"]),
+        ("beta", "set", "1")
+    );
+    for row in [alpha, beta] {
+        assert!(row["addr"].parse::<std::net::SocketAddr>().is_ok());
+        assert_eq!(row["laddr"], format!("127.0.0.1:{}", server.port));
+        assert!(row["age"].parse::<u64>().unwrap() >= row["idle"].parse::<u64>().unwrap());
+        for (field, expected) in [
+            ("db", "0"),
+            ("sub", "0"),
+            ("psub", "0"),
+            ("user", "default"),
+            ("resp", "2"),
+        ] {
+            assert_eq!(row[field], expected);
+        }
+    }
+
+    let payload = list_reply(
+        &mut control,
+        &[
+            b"ID",
+            second_id.as_bytes(),
+            b"0",
+            first_id.as_bytes(),
+            first_id.as_bytes(),
+        ],
+    );
+    assert_eq!(
+        client_rows(&payload)
+            .iter()
+            .map(|row| row["id"])
+            .collect::<Vec<_>>(),
+        [&second_id, &first_id, &first_id]
+    );
+    assert_eq!(second.call(&[b"RESET"]), Reply::Simple(b"RESET".to_vec()));
+    let payload = list_reply(&mut control, &[b"ID", second_id.as_bytes()]);
+    let row = &client_rows(&payload)[0];
+    assert_eq!((row["name"], row["multi"], row["cmd"]), ("", "-1", "reset"));
+}
+
+#[test]
+fn client_list_filters_types_and_removes_closed_connections() {
+    let server = Server::start();
+    let mut control = Client::new(&server);
+    let mut subscriber = Client::new(&server);
+    let id = client_id_string(&mut subscriber);
+    assert_eq!(
+        subscriber.call(&[b"SUBSCRIBE", b"events"]),
+        array(vec![bulk(b"subscribe"), bulk(b"events"), integer(1)])
+    );
+    assert_eq!(
+        subscriber.call(&[b"PSUBSCRIBE", b"events:*"]),
+        array(vec![bulk(b"psubscribe"), bulk(b"events:*"), integer(2)])
+    );
+    let payload = list_reply(&mut control, &[b"TYPE", b"pubsub"]);
+    let rows = client_rows(&payload);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0]["id"], rows[0]["sub"], rows[0]["psub"]),
+        (id.as_str(), "1", "1")
+    );
+    let payload = list_reply(&mut control, &[b"TYPE", b"normal"]);
+    assert!(client_rows(&payload).iter().all(|row| row["id"] != id));
+
+    let mut replica = server.connect().unwrap();
+    replica.write_all(b"*1\r\n$8\r\nREPLSYNC\r\n").unwrap();
+    let mut length = [0; 8];
+    replica.read_exact(&mut length).unwrap();
+    let mut snapshot = vec![0; u64::from_be_bytes(length) as usize];
+    replica.read_exact(&mut snapshot).unwrap();
+    let payload = list_reply(&mut control, &[b"TYPE", b"replica"]);
+    let rows = client_rows(&payload);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["cmd"], "replsync");
+    let replica_id = rows[0]["id"];
+    assert_eq!(list_reply(&mut control, &[b"TYPE", b"master"]), b"");
+    drop(replica);
+    assert_eq!(subscriber.call(&[b"QUIT"]), ok());
+    subscriber.assert_closed();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !list_reply(&mut control, &[b"ID", id.as_bytes(), replica_id.as_bytes()]).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "closed clients remain registered"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        control.call(&[b"CLIENT", b"LIST", b"TYPE", b"invalid"]),
+        Reply::Error(b"ERR Unknown client type 'invalid'".to_vec())
+    );
+    assert_eq!(
+        control.call(&[b"CLIENT", b"LIST", b"ID", b"01"]),
+        Reply::Error(b"ERR Invalid client ID".to_vec())
+    );
+    assert_eq!(
+        control.call(&[b"CLIENT", b"LIST", b"TYPE"]),
+        Reply::Error(b"ERR syntax error".to_vec())
+    );
 }
 fn command_entry(name: &[u8], arity: i64, keys: (i64, i64, i64), subcommands: Vec<Reply>) -> Reply {
     array(vec![
@@ -95,6 +255,7 @@ fn command_introspection_reports_dispatch_metadata_and_unknown_names_in_place() 
                 command_entry(b"client|id", 2, (0, 0, 0), vec![]),
                 command_entry(b"client|info", 2, (0, 0, 0), vec![]),
                 command_entry(b"client|kill", -3, (0, 0, 0), vec![]),
+                command_entry(b"client|list", -2, (0, 0, 0), vec![]),
                 command_entry(b"client|reply", 3, (0, 0, 0), vec![]),
                 command_entry(b"client|setinfo", 4, (0, 0, 0), vec![]),
                 command_entry(b"client|setname", 3, (0, 0, 0), vec![]),

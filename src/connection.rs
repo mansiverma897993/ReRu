@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Per-socket RESP2 negotiation and client metadata. No dataset mutations.
-use crate::{protocol, Store};
+use crate::{clients::Registration, protocol, Store};
+use std::fmt::Write;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +11,6 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Session {
     id: u64,
-    name: Vec<u8>,
     library: Vec<u8>,
     library_version: Vec<u8>,
     peer: SocketAddr,
@@ -37,6 +37,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
             Some(b"SETINFO") => command.len() == 4,
             Some(b"REPLY") => command.len() == 3,
             Some(b"KILL") => command.len() >= 3,
+            Some(b"LIST") => true,
             _ => false,
         },
         _ => return None,
@@ -50,6 +51,8 @@ pub fn client_subcommand_name(command: &[Vec<u8>]) -> Option<&'static str> {
     let subcommand = command.get(1)?;
     if subcommand.eq_ignore_ascii_case(b"KILL") {
         Some("client|kill")
+    } else if subcommand.eq_ignore_ascii_case(b"LIST") {
+        Some("client|list")
     } else if subcommand.eq_ignore_ascii_case(b"REPLY") {
         Some("client|reply")
     } else {
@@ -68,7 +71,6 @@ impl Session {
     pub fn new(stream: &TcpStream) -> io::Result<Self> {
         Ok(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            name: Vec::new(),
             library: Vec::new(),
             library_version: Vec::new(),
             peer: stream.peer_addr()?,
@@ -83,16 +85,18 @@ impl Session {
         store: &'a Store,
         socket: &TcpStream,
     ) -> io::Result<crate::clients::Registration<'a>> {
-        store.client_registry.register(self.id, self.peer, socket)
+        store
+            .client_registry
+            .register(self.id, self.peer, self.local, socket)
     }
 
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, client: &Registration<'_>) {
         // The socket ID and library identity survive RESET, as in Redis.
-        self.name.clear();
+        client.set_name(b"");
         self.reply_mode = ReplyMode::On;
     }
 
@@ -135,6 +139,7 @@ impl Session {
         &mut self,
         c: &[Vec<u8>],
         store: &Store,
+        client: &Registration<'_>,
         authenticated: &mut bool,
     ) -> Option<Vec<u8>> {
         let valid = valid_arity(c)?;
@@ -149,7 +154,7 @@ impl Session {
             ));
         }
         let reply = if c[0].eq_ignore_ascii_case(b"HELLO") {
-            self.hello(c, store, authenticated)
+            self.hello(c, store, client, authenticated)
         } else if c[0].eq_ignore_ascii_case(b"SELECT") {
             match protocol::parse_int(&c[1]) {
                 Some(0) => b"+OK\r\n".to_vec(),
@@ -161,10 +166,13 @@ impl Session {
         } else if c[0].eq_ignore_ascii_case(b"CLIENT") {
             match c[1].to_ascii_uppercase().as_slice() {
                 b"ID" => format!(":{}\r\n", self.id).into_bytes(),
-                b"GETNAME" => if self.name.is_empty() { b"$-1\r\n".to_vec() } else { protocol::bulk(&self.name) },
+                b"GETNAME" => {
+                    let name = client.name();
+                    if name.is_empty() { b"$-1\r\n".to_vec() } else { protocol::bulk(name.as_bytes()) }
+                },
                 b"SETNAME" => {
                     if !valid_text(&c[2]) { invalid_name() }
-                    else { self.name.clone_from(&c[2]); b"+OK\r\n".to_vec() }
+                    else { client.set_name(&c[2]); b"+OK\r\n".to_vec() }
                 }
                 b"SETINFO" => {
                     let field = if c[2].eq_ignore_ascii_case(b"LIB-NAME") { Some(&mut self.library) }
@@ -187,9 +195,10 @@ impl Session {
                     _ => protocol::error("syntax error"),
                 },
                 b"KILL" => self.kill(&c[2..], store),
+                b"LIST" => list_clients(&c[2..], store),
                 b"INFO" => protocol::bulk(format!(
                     "id={} addr={} laddr={} name={} age={} db=0 user=default resp=2 lib-name={} lib-ver={}\n",
-                    self.id, self.peer, self.local, String::from_utf8_lossy(&self.name),
+                    self.id, self.peer, self.local, client.name(),
                     self.created.elapsed().as_secs(), String::from_utf8_lossy(&self.library),
                     String::from_utf8_lossy(&self.library_version)).as_bytes()),
                 _ => unreachable!(),
@@ -245,7 +254,13 @@ impl Session {
         }
     }
 
-    fn hello(&mut self, c: &[Vec<u8>], store: &Store, authenticated: &mut bool) -> Vec<u8> {
+    fn hello(
+        &mut self,
+        c: &[Vec<u8>],
+        store: &Store,
+        client: &Registration<'_>,
+        authenticated: &mut bool,
+    ) -> Vec<u8> {
         if let Some(version) = c.get(1) {
             let version = protocol::parse_int(version);
             match version {
@@ -284,7 +299,7 @@ impl Session {
             return b"-NOAUTH HELLO must be called with the client already authenticated, otherwise use HELLO 2 AUTH default <password>.\r\n".to_vec();
         }
         if let Some(name) = name {
-            self.name.clone_from(name);
+            client.set_name(name);
         }
         let mut response = b"*14\r\n".to_vec();
         for (key, value) in [
@@ -318,4 +333,69 @@ impl Session {
         }
         response
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum ClientType {
+    Normal,
+    Master,
+    Replica,
+    PubSub,
+}
+
+fn list_clients(args: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    let mut ids = Vec::new();
+    let (client_type, ids) = match args {
+        [] => (None, None),
+        [flag, kind] if flag.eq_ignore_ascii_case(b"TYPE") => {
+            let kind = match kind.to_ascii_uppercase().as_slice() {
+                b"NORMAL" => ClientType::Normal,
+                b"MASTER" => ClientType::Master,
+                b"REPLICA" | b"SLAVE" => ClientType::Replica,
+                b"PUBSUB" => ClientType::PubSub,
+                _ => {
+                    return protocol::error(&format!(
+                        "Unknown client type '{}'",
+                        String::from_utf8_lossy(kind)
+                    ))
+                }
+            };
+            (Some(kind), None)
+        }
+        [flag, values @ ..] if flag.eq_ignore_ascii_case(b"ID") && !values.is_empty() => {
+            for id in values {
+                let Some(number) =
+                    protocol::parse_int(id).filter(|number| number.to_string().as_bytes() == id)
+                else {
+                    return protocol::error("Invalid client ID");
+                };
+                if let Ok(id) = u64::try_from(number) {
+                    ids.push(id);
+                }
+            }
+            (None, Some(ids.as_slice()))
+        }
+        _ => return protocol::error("syntax error"),
+    };
+
+    let mut response = String::new();
+    for client in store.client_registry.snapshots(ids) {
+        let (sub, psub) = store.pubsub.subscription_counts(client.id);
+        let kind = if client.replica {
+            ClientType::Replica
+        } else if sub + psub != 0 {
+            ClientType::PubSub
+        } else {
+            ClientType::Normal
+        };
+        if client_type.as_ref().is_some_and(|filter| *filter != kind) {
+            continue;
+        }
+        writeln!(response,
+            "id={} addr={} laddr={} name={} age={} idle={} db=0 sub={sub} psub={psub} multi={} cmd={} user=default resp=2",
+            client.id, client.peer, client.local, client.name, client.age, client.idle,
+            client.queued.map_or(-1, |count| count as i64), client.last_command,
+        ).unwrap();
+    }
+    protocol::bulk(response.as_bytes())
 }

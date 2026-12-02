@@ -24,6 +24,8 @@ ReRu is a single binary with a deliberately small runtime:
   mark after acquiring the command gate. A matching caller shuts down through
   normal connection cleanup after sending its reply. Windows uses a short read
   timeout to check cancellation even if socket shutdown leaves a read pending.
+  `CLIENT LIST` copies handles out of the registry before taking metadata
+  snapshots and formatting the reply. The socket write holds no registry lock.
 
 The tradeoff is intentional: the code stays readable at the cost of one OS
 thread per connection. See [Project status](../README.md#project-status).
