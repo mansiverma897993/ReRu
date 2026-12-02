@@ -11,8 +11,8 @@ tests; it does not certify complete compatibility with Redis.
 | Strings/cache | `SET`, `GET`, `INCR`, `GETEX`, `GETDEL`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`, `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS` | Binary values; SET NX/XX/GET/EX/PX/EXAT/PXAT/KEEPTTL; GETEX expiry/PERSIST; multi-key access, numeric arithmetic and byte ranges; longest common subsequence with LEN/IDX/MINMATCHLEN/WITHMATCHLEN |
 | Lists | `RPUSH`, `LPUSH`, `LPUSHX`, `RPUSHX`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LINSERT`, `LTRIM`, `LREM`, `LPOS`, `LPOP`, `RPOP`, `RPOPLPUSH`, `LMOVE`, `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `LMPOP`, `BLMPOP` | Multiple elements, negative indexes, edits, moves, position search, single/multi-key blocking pops and moves with timeout |
 | Streams | `XADD`, `XRANGE`, `XREVRANGE`, `XREAD`, `XLEN`, `XDEL`, `XTRIM`, `XGROUP CREATE`, `XGROUP SETID`, `XGROUP DESTROY`, `XGROUP CREATECONSUMER`, `XGROUP DELCONSUMER`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO GROUPS`, `XINFO CONSUMERS`, `XINFO STREAM`, `XSETID` | IDs, ranges, deletion, exact trimming, blocking reads, consumer groups, pending entries, acknowledgement, claiming and diagnostics; XADD NOMKSTREAM/MAXLEN/MINID. XRANGE with COUNT 0 or a negative count returns a null array for an existing stream and an empty array for a missing key; XREAD/XREADGROUP treat COUNT 0 or a negative count as unlimited |
-| Hashes | `HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX` | Binary fields/values, multiple field updates, missing-field nil replies, increments, cursor iteration, per-field expiry and conditional TTL changes; HSETEX/HGETEX/HEXPIRE accept options before or after FIELDS, field deadlines use Redis's 46-bit millisecond cap, HTTL rounds up, and HEXPIRETIME rounds the absolute second up |
-| Sets | `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SINTER`, `SINTERCARD`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SSCAN` | Binary members, deduplication, membership, cardinality, random selection, atomic moves, set algebra and cursor iteration; SINTERCARD LIMIT |
+| Hashes | `HSET`, `HMSET`, `HSETNX`, `HGET`, `HGETDEL`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX` | Binary fields/values, multiple field updates, missing-field nil replies, increments, cursor iteration, per-field expiry and conditional TTL changes; HSETEX/HGETEX/HEXPIRE accept options before or after FIELDS, field deadlines use Redis's 46-bit millisecond cap, HTTL rounds up, and HEXPIRETIME rounds the absolute second up |
+| Sets | `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SUNIONCARD`, `SINTER`, `SINTERCARD`, `SDIFF`, `SDIFFCARD`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SSCAN` | Binary members, deduplication, membership, cardinality, random selection, atomic moves, set algebra and cursor iteration; exact SINTERCARD/SUNIONCARD/SDIFFCARD with LIMIT |
 | Sorted sets | `ZADD`, `ZINCRBY`, `ZCARD`, `ZSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGESTORE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZCOUNT`, `ZLEXCOUNT`, `ZREM`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYLEX`, `ZMSCORE`, `ZSCAN`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZDIFF`, `ZDIFFSTORE`, `ZINTERCARD` | Score-ordered members, rank, score and lex ranges, ZADD NX/XX/GT/LT/CH/INCR, cursor iteration, range removal, ordered and multi-key blocking pops, weighted algebra and destination storing |
 | Vector sets | `VADD`, `VCARD`, `VDIM`, `VEMB`, `VREM`, `VSIM` | Bounded VALUES/FP32 inserts, Q8 or NOQUANT storage, binary members, exact `VSIM ... TRUTH` with COUNT and WITHSCORES |
 | Bitmaps | `SETBIT`, `GETBIT`, `BITCOUNT`, `BITOP`, `BITPOS`, `BITFIELD`, `BITFIELD_RO` | Bitmaps stored as strings, byte/bit count ranges, AND/OR/XOR/NOT; bitfield GET/SET/INCRBY, signed/unsigned widths, `#` offsets and WRAP/SAT/FAIL overflow modes |
@@ -44,9 +44,10 @@ entries, and `COMMAND COUNT` counts those entries. Redis documents
 [`COMMAND COUNT`](https://redis.io/docs/latest/commands/command-count/), and
 [`COMMAND INFO`](https://redis.io/docs/latest/commands/command-info/).
 
-Total: **237 Redis command metadata entries**, or **51.6% name presence**
-against 459 entries in the pinned Redis 8.10.2 metadata. This is neither a
-behavior pass rate nor a percentage of Redis completed. Run
+ReRu lists **242 commands and subcommands**. Of these, **236 match (51.4%)** the
+459 entries in the pinned Redis 8.10.2 command JSON inventory. The other six
+are vector commands absent from that inventory. This measures command names.
+Run
 `powershell -File scripts/command_coverage.ps1 -RedisSource PATH_TO_REDIS_8_10_2`
 from the repository root to reproduce the count. Many options and error cases
 within those entries remain unsupported.
@@ -107,7 +108,11 @@ and a Redis 8.10.2 differential test.
 `SINTERCARD` supports multiple keys and `LIMIT`. `SPOP` and `SRANDMEMBER` use a
 randomized member order; a count above the set size returns the whole set, while
 repeating negative counts are capped at one million elements to bound
-allocation. Set store variants replace the destination and clear its previous
+allocation. Exact `SUNIONCARD` and `SDIFFCARD` count members without returning
+them. `LIMIT 0` means unlimited. `SUNIONCARD APPROX` returns an unsupported error.
+`HGETDEL` returns values in requested field order, with nil for missing or
+already-removed fields. Deleting the last field removes the key.
+Set store variants replace the destination and clear its previous
 TTL.
 `HRANDFIELD` follows the same clamping and cap rules, and `HRANDFIELD ...
 WITHVALUES` rejects counts outside ±`i64::MAX/2` because each field costs two
@@ -493,13 +498,20 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   implement Redis 7 multipart AOF manifests, automatic rewrite thresholds, configurable
   fsync policy, or arbitrary external AOF import. It cannot be combined with
   `--snapshot` or `--replicaof` yet. Without manual compaction, files grow with writes.
-- Optional `--replicaof HOST PORT` provides read-only ReRu replicas, initial
-  synchronization, subsequent full dataset snapshots and reconnection.
+- Optional `--replicaof HOST PORT` provides read-only ReRu replicas. Each
+  connection starts with a full snapshot. Subsequent frames contain only keys
+  changed by the command or transaction, with deletions represented by absent
+  values. A replica applies the batch atomically and invalidates watches for
+  those keys. Reconnecting starts a new full sync.
   `CONFIG SET` remains available on a replica; dataset writes do not, and
   eviction is skipped so a lowered `maxmemory` does not drop replicated keys.
-- Replication uses custom `RERUREP1` frames with changed-key metadata. Use matching
-  builds on both ends. Redis PSYNC, partial resynchronization, acknowledgments,
-  WAIT and failover are not implemented.
+- Replication uses custom `RERUREP2` frames. Upgrade the primary and replicas
+  together; earlier `RERUREP1` builds cannot exchange frames with this version.
+  Each frame is capped at 512 MiB. If a replica falls behind its eight-frame
+  queue, its connection closes after the queued frames drain and it reconnects
+  for a full sync. Replicas configured with `--snapshot` still write a complete
+  local snapshot for each update. Redis PSYNC, partial resynchronization,
+  acknowledgments, WAIT and failover are not implemented.
 - Persistence errors do not roll back the in-memory command. Disk failure
   recovery and configurable durability policy need further work.
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use crate::{mark_modified, protocol, remove_expired, Entry, Store, Value};
+use crate::{eviction, mark_modified, protocol, remove_expired, Entry, Store, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -410,7 +410,7 @@ fn set_options(command: &[Vec<u8>]) -> Result<SetOptions, Vec<u8>> {
     })
 }
 
-fn set(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+pub fn set(command: &[Vec<u8>], store: &Store, maxmemory: usize) -> Vec<u8> {
     let options = match set_options(command) {
         Ok(value) => value,
         Err(error) => return error,
@@ -440,15 +440,29 @@ fn set(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         Expiration::Keep => existing.and_then(|entry| entry.expires_at),
         Expiration::At(deadline) => Some(deadline),
     };
-    entries.insert(
-        key.clone(),
-        Entry {
-            value: Value::String(command[2].clone()),
-            expires_at,
-        },
-    );
-    if expires_at.is_some_and(|deadline| deadline.at <= Instant::now()) {
+    let now = Instant::now();
+    if expires_at.is_some_and(|deadline| deadline.at <= now) {
         entries.remove(key);
+    } else {
+        if maxmemory != 0 {
+            let old_bytes = existing
+                .filter(|entry| entry.expires_at.is_none_or(|deadline| deadline.at > now))
+                .map_or(0, |entry| eviction::entry_bytes(key, entry));
+            let new_bytes = eviction::entry_bytes_with_content(key, command[2].len());
+            let growth = new_bytes.saturating_sub(old_bytes);
+            if growth != 0
+                && eviction::dataset_bytes_at(&entries, now).saturating_add(growth) > maxmemory
+            {
+                return eviction::oom();
+            }
+        }
+        entries.insert(
+            key.clone(),
+            Entry {
+                value: Value::String(command[2].clone()),
+                expires_at,
+            },
+        );
     }
     mark_modified(store, key);
     if options.get {
@@ -593,7 +607,7 @@ fn legacy_set(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         }
         _ => unreachable!(),
     }
-    let reply = set(&args, store);
+    let reply = set(&args, store, 0);
     if matches!(kind, Command::SetNx) {
         if reply == b"+OK\r\n" {
             b":1\r\n".to_vec()
@@ -788,7 +802,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         )));
     }
     Some(match kind {
-        Command::Set => set(command, store),
+        Command::Set => set(command, store, 0),
         Command::SetNx | Command::SetEx | Command::PSetEx | Command::GetSet => {
             legacy_set(kind, command, store)
         }

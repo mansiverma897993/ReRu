@@ -64,6 +64,20 @@ pub(crate) fn read_bytes(cursor: &mut Cursor<&[u8]>) -> io::Result<Vec<u8>> {
 }
 
 pub fn encode(entries: &HashMap<Vec<u8>, Entry>) -> io::Result<Vec<u8>> {
+    encode_entries(entries.iter())
+}
+
+pub fn encode_changes(entries: &HashMap<Vec<u8>, Entry>, keys: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    let changed: Vec<_> = keys
+        .iter()
+        .filter_map(|key| entries.get_key_value(key))
+        .collect();
+    encode_entries(changed.into_iter())
+}
+
+fn encode_entries<'a>(
+    entries: impl ExactSizeIterator<Item = (&'a Vec<u8>, &'a Entry)>,
+) -> io::Result<Vec<u8>> {
     let mut output = MAGIC.to_vec();
     put_u64(
         &mut output,

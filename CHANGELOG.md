@@ -8,7 +8,16 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- ReRu replicas receive one initial snapshot, then batches containing only
+  changed keys. Primary and replica must both use the new `RERUREP2` format.
+- `SET` under `noeviction` checks growth before writing and avoids cloning the
+  dataset. Overwrites that do not grow the dataset also skip the full estimate.
+
 ### Added
+
+- Added `HGETDEL` and exact `SUNIONCARD` and `SDIFFCARD` with `LIMIT`.
 
 - Added `MEMORY USAGE key [SAMPLES count]`, which reports ReRu's logical
   per-key estimate (key name, value and entry overhead) rather than allocator
@@ -27,6 +36,7 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- `COMMAND INFO MIGRATE` reports Redis's legacy key position.
 - `MULTI` now uses `COMMAND` arity metadata for ordinary commands: variadic
   commands queue at their minimum arity and report invalid argument shapes in
   `EXEC`, while fixed-arity errors still abort at queue time.

@@ -78,7 +78,7 @@ struct SharedStore {
     aof_rewrite: aof::Rewrite,
     auth: auth::Settings,
     rdb: rdb::Persistence,
-    replicas: Mutex<Vec<SyncSender<Vec<u8>>>>,
+    replicas: Mutex<Vec<SyncSender<Arc<[u8]>>>>,
     read_only: bool,
     watched_keys: Mutex<HashMap<Vec<u8>, WatchRegistration>>,
     pending_keys: Mutex<HashSet<Vec<u8>>>,
@@ -357,6 +357,13 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
         return response;
     }
     let importing = command[0].eq_ignore_ascii_case(b"__RERU_IMPORT");
+    if settings.policy == eviction::Policy::NoEviction
+        && command[0].eq_ignore_ascii_case(b"SET")
+        && command.len() >= 3
+    {
+        store.eviction.touch(command, store);
+        return cache::set(command, store, settings.maxmemory);
+    }
     if settings.policy.is_allkeys() && !importing {
         let response = execute_command(command, store, allow_blocking, None);
         record_write(store, command, &response);
@@ -384,11 +391,7 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
     let changed = store.staged_keys.lock().unwrap().take().unwrap();
     if overflow || failed {
         *store.entries.lock().unwrap() = before;
-        return if overflow {
-            b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
-        } else {
-            response
-        };
+        return if overflow { eviction::oom() } else { response };
     }
     for key in changed {
         if store.entries.lock().unwrap().contains_key(&key) {
@@ -425,17 +428,24 @@ fn save_and_publish(store: &Store) -> io::Result<()> {
         if let Some(path) = &store.aof_path {
             aof::append(path, &changed_keys, &store.entries.lock().unwrap())?;
         }
-        if store.snapshot_path.is_some() || !store.replicas.lock().unwrap().is_empty() {
+        if let Some(path) = &store.snapshot_path {
             let bytes = persistence::encode(&store.entries.lock().unwrap())?;
-            if let Some(path) = &store.snapshot_path {
-                persistence::save(path, &bytes)?;
+            persistence::save(path, &bytes)?;
+        }
+        let mut replicas = store.replicas.lock().unwrap();
+        if !replicas.is_empty() {
+            let bytes = persistence::encode_changes(&store.entries.lock().unwrap(), &changed_keys)
+                .and_then(|bytes| replication::encode(&bytes, Some(&changed_keys)));
+            match bytes {
+                Ok(bytes) => {
+                    let update: Arc<[u8]> = bytes.into();
+                    replicas.retain(|sender| sender.try_send(Arc::clone(&update)).is_ok());
+                }
+                Err(error) => {
+                    replicas.clear();
+                    return Err(error);
+                }
             }
-            let update = replication::encode(&bytes, Some(&changed_keys))?;
-            store
-                .replicas
-                .lock()
-                .unwrap()
-                .retain(|sender| sender.try_send(update.clone()).is_ok());
         }
         Ok(())
     })();
@@ -454,7 +464,7 @@ fn serve_replica(mut stream: TcpStream, store: &Store) -> io::Result<()> {
     // Replica frames are written with a single write_all, so give the link a
     // generous timeout instead of the short client reply timeout.
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let (sender, receiver) = mpsc::sync_channel(8);
+    let (sender, receiver) = mpsc::sync_channel::<Arc<[u8]>>(8);
     let initial = {
         let _gate = store.command_gate.lock().unwrap();
         let snapshot = persistence::encode(&store.entries.lock().unwrap())?;
@@ -490,6 +500,7 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
                 stream.set_write_timeout(None)?;
             }
             stream.write_all(b"*1\r\n$8\r\nREPLSYNC\r\n")?;
+            let mut synced = false;
             loop {
                 let mut length = [0; 8];
                 stream.read_exact(&mut length)?;
@@ -503,21 +514,39 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
                 let mut bytes = vec![0; size as usize];
                 stream.read_exact(&mut bytes)?;
                 let update = replication::decode(&bytes)?;
-                let entries = persistence::decode(update.snapshot)?;
                 let _gate = store.command_gate.lock().unwrap();
-                if let Some(path) = &store.snapshot_path {
-                    persistence::save(path, update.snapshot)?;
-                }
-                if update.full_sync {
-                    for item in store.watched_keys.lock().unwrap().values_mut() {
-                        item.revision = item.revision.wrapping_add(1);
+                match update {
+                    replication::Update::Full { entries, snapshot } if !synced => {
+                        if let Some(path) = &store.snapshot_path {
+                            persistence::save(path, snapshot)?;
+                        }
+                        *store.entries.lock().unwrap() = entries;
+                        for item in store.watched_keys.lock().unwrap().values_mut() {
+                            item.revision = item.revision.wrapping_add(1);
+                        }
+                        synced = true;
                     }
-                } else {
-                    for key in &update.changed_keys {
-                        invalidate_watch(&store, key);
+                    replication::Update::Delta {
+                        changed_keys,
+                        entries,
+                    } if synced => {
+                        replication::apply_delta(
+                            &mut store.entries.lock().unwrap(),
+                            &changed_keys,
+                            entries,
+                            store.snapshot_path.as_deref(),
+                        )?;
+                        for key in &changed_keys {
+                            invalidate_watch(&store, key);
+                        }
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected ReRu replication frame",
+                        ));
                     }
                 }
-                *store.entries.lock().unwrap() = entries;
                 store.changed.notify_all();
             }
         })();

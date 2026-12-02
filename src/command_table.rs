@@ -72,6 +72,7 @@ const COMMANDS: &[&str] = &[
     "hexpireat",
     "hexpiretime",
     "hget",
+    "hgetdel",
     "hgetall",
     "hgetex",
     "hincrby",
@@ -153,6 +154,7 @@ const COMMANDS: &[&str] = &[
     "scan",
     "scard",
     "sdiff",
+    "sdiffcard",
     "sdiffstore",
     "select",
     "set",
@@ -175,6 +177,7 @@ const COMMANDS: &[&str] = &[
     "substr",
     "subscribe",
     "sunion",
+    "sunioncard",
     "sunionstore",
     "time",
     "touch",
@@ -276,7 +279,7 @@ fn metadata(name: &str) -> Metadata {
         | "incrbyfloat" | "latency|history" | "hget" | "hstrlen" | "sismember" | "zscore"
         | "rpoplpush" | "rename" | "renamenx" | "lindex" | "hexists" | "object|encoding"
         | "object|refcount" => 3,
-        "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hgetex" => -5,
+        "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hgetex" | "hgetdel" => -5,
         "config|resetstat" => 2,
         "client|setinfo" | "hincrby" | "hincrbyfloat" | "hsetnx" | "smove" | "lset" | "lrem"
         | "zcount" | "zlexcount" | "zremrangebyrank" | "zremrangebyscore" | "zremrangebylex" => 4,
@@ -300,8 +303,9 @@ fn metadata(name: &str) -> Metadata {
         "hset" | "hmset" | "zadd" => -4,
         "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "hsetex" => -6,
         "hdel" | "hmget" | "smismember" | "zmscore" | "xdel" | "hscan" | "sscan" | "zscan"
-        | "sintercard" | "zintercard" | "xpending" | "zrank" | "zrevrank" | "lpos" | "zunion"
-        | "zinter" | "zdiff" | "expire" | "pexpire" | "expireat" | "pexpireat" | "copy" => -3,
+        | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "xpending" | "zrank"
+        | "zrevrank" | "lpos" | "zunion" | "zinter" | "zdiff" | "expire" | "pexpire"
+        | "expireat" | "pexpireat" | "copy" => -3,
         "sadd" | "srem" | "zrem" | "rpush" | "lpush" | "rpushx" | "lpushx" | "blpop" | "brpop"
         | "bzpopmin" | "bzpopmax" => -3,
         "subscribe" | "psubscribe" => -2,
@@ -338,7 +342,7 @@ fn metadata(name: &str) -> Metadata {
 
     let (first_key, last_key, key_step) = match name {
         "command" | "command|count" | "command|info" | "acl" | "acl|whoami" | "auth" | "asking"
-        | "migrate" | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
+        | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
         | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|getname"
         | "client|id" | "client|info" | "client|reply" | "client|setinfo" | "client|setname"
         | "config" | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize"
@@ -347,8 +351,8 @@ fn metadata(name: &str) -> Metadata {
         | "quit" | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time"
         | "unwatch" | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
         | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
-        | "zmpop" | "bzmpop" | "sintercard" | "zintercard" | "zdiff" | "zinter" | "zunion"
-        | "memory" => (0, 0, 0),
+        | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"
+        | "zdiff" | "zinter" | "zunion" | "memory" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),
@@ -359,6 +363,7 @@ fn metadata(name: &str) -> Metadata {
         | "pfcount" | "pfmerge" | "touch" => (1, -1, 1),
         "blpop" | "brpop" | "bzpopmin" | "bzpopmax" => (1, -2, 1),
         "bitop" => (2, -1, 1),
+        "migrate" => (3, 3, 1),
         "xgroup|create"
         | "xgroup|setid"
         | "xgroup|destroy"
@@ -489,9 +494,11 @@ pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
         (count > 0 && end <= command.len()).then(|| (keys_at..end).collect::<Vec<_>>())
     };
     match root.as_str() {
-        "lmpop" | "zmpop" | "sintercard" | "zintercard" | "zunion" | "zinter" | "zdiff" => {
-            return count_range(1, 2)
-        }
+        // The migration handler validates slot ownership and returns NOKEY
+        // when the source lacks the key, even while the slot is migrating.
+        "migrate" => return Some(Vec::new()),
+        "lmpop" | "zmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zunion"
+        | "zinter" | "zdiff" => return count_range(1, 2),
         "blmpop" | "bzmpop" => return count_range(2, 3),
         "zunionstore" | "zinterstore" | "zdiffstore" => {
             let mut indices = vec![1];

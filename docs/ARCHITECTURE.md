@@ -120,8 +120,9 @@ target commits it before replying, and the source deletes only after `+OK`.
 - **AOF mode** appends the RESP transaction through `aof.rs`, then fsyncs
   according to the configured mode.
 - **RDB mode** does not write on every change; `SAVE` and `BGSAVE` call `rdb.rs`.
-- **Replication** broadcasts a snapshot frame on first connect, then one frame
-  per write, to every registered replica sender.
+- **Replication** sends a full snapshot on connect. Later frames carry the
+  values and deletions for modified keys, with one shared frame queued for all
+  replicas. Updates from a transaction apply under the command gate as a batch.
 
 AOF replay runs at startup before the listener serves traffic. Background AOF
 rewrite snapshots the dataset, records writes that arrive during the rewrite,
@@ -139,7 +140,9 @@ batches. Reads also prune expired hash fields and check key `expires_at` lazily.
 `eviction.rs` computes a logical dataset estimate and, when it exceeds
 `--maxmemory`, applies the configured policy. The estimate is not process RSS;
 allocator overhead and connection buffers are excluded. `noeviction` returns an
-error instead of deleting keys.
+error instead of deleting keys. Under `noeviction`, `SET` checks its projected
+growth before mutation. Growing writes still calculate the dataset estimate;
+same-size and shrinking `SET` updates skip that scan.
 
 ## Concurrency rules
 

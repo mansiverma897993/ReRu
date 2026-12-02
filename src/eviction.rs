@@ -381,7 +381,10 @@ impl Eviction {
             command[1..].iter().collect()
         } else if name.eq_ignore_ascii_case(b"MSET") || name.eq_ignore_ascii_case(b"MSETNX") {
             command[1..].iter().step_by(2).collect()
-        } else if name.eq_ignore_ascii_case(b"SINTERCARD") {
+        } else if [b"SINTERCARD".as_slice(), b"SUNIONCARD", b"SDIFFCARD"]
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        {
             let count = std::str::from_utf8(&command[1])
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
@@ -607,11 +610,22 @@ pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
             .sum(),
         Value::VectorSet(set) => set.estimated_bytes(),
     };
+    entry_bytes_with_content(key, content)
+}
+
+pub(crate) fn entry_bytes_with_content(key: &[u8], content: usize) -> usize {
     key.len().saturating_add(64).saturating_add(content)
 }
 
+pub(crate) fn oom() -> Vec<u8> {
+    b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
+}
+
 pub fn dataset_bytes(entries: &HashMap<Vec<u8>, Entry>) -> usize {
-    let now = Instant::now();
+    dataset_bytes_at(entries, Instant::now())
+}
+
+pub(crate) fn dataset_bytes_at(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> usize {
     entries
         .iter()
         .filter(|(_, entry)| entry.expires_at.is_none_or(|at| at.at > now))

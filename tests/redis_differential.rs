@@ -11,6 +11,57 @@ fn compare(ours: &mut Client, redis: &mut Client, command: &[&[u8]]) {
     assert_eq!(actual, expected, "reply mismatch for {command:?}");
 }
 
+#[test]
+fn hash_getdel_and_set_cardinality_match_redis_8_10() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    if redis.call(&[b"COMMAND", b"INFO", b"SDIFFCARD"]) == array(vec![client::Reply::Bulk(None)]) {
+        return;
+    }
+    let (hash, set_a, set_b, string) = (
+        b"diff:cards:hash".as_slice(),
+        b"diff:cards:a".as_slice(),
+        b"diff:cards:b".as_slice(),
+        b"diff:cards:str".as_slice(),
+    );
+    let reset = &[b"DEL".as_slice(), hash, set_a, set_b, string];
+    redis.call(reset);
+    for command in [
+        &[b"HSET".as_slice(), hash, b"f\0", b"v\0", b"f2", b"v2"][..],
+        &[b"HGETDEL", hash, b"NOPE", b"1", b"f\0"],
+        &[b"HGETDEL", hash, b"FIELDS", b"0", b"f\0"],
+        &[b"HGETDEL", hash, b"FIELDS", b"2", b"f\0"],
+        &[
+            b"HGETDEL", hash, b"FIELDS", b"3", b"f\0", b"f\0", b"missing",
+        ],
+        &[b"HGETDEL", hash, b"fields", b"1", b"f2"],
+        &[b"HGETDEL", hash, b"FIELDS", b"1", b"f2"],
+        &[b"SADD", set_a, b"1", b"2", b"3"],
+        &[b"SADD", set_b, b"3", b"4"],
+        &[b"SET", string, b"x"],
+        &[b"HGETDEL", string, b"NOPE", b"0", b"f"],
+    ] {
+        compare(&mut ours, &mut redis, command);
+    }
+    for name in [b"SUNIONCARD".as_slice(), b"SDIFFCARD"] {
+        for command in [
+            &[name, b"2", set_a, set_b][..],
+            &[name, b"2", set_a, set_b, b"LIMIT", b"1"],
+            &[name, b"2", set_a, string, b"LIMIT", b"1"],
+            &[name, b"3", set_a, set_b],
+            &[name, b"0", set_a],
+            &[name, b"1", set_a, b"LIMIT", b"-1"],
+        ] {
+            compare(&mut ours, &mut redis, command);
+        }
+    }
+    redis.call(reset);
+}
+
 fn compare_command_metadata(entry: &client::Reply, redis: &mut Client) {
     let client::Reply::Array(Some(fields)) = entry else {
         panic!("invalid COMMAND entry: {entry:?}")

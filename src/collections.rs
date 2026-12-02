@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{mark_modified, protocol, pubsub::glob_matches, remove_expired, Entry, Store, Value};
 use std::collections::hash_map::RandomState;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 mod hash_expiry;
@@ -13,6 +13,7 @@ enum Command {
     Hmset,
     Hsetnx,
     Hget,
+    Hgetdel,
     Hmget,
     Hgetall,
     Hdel,
@@ -34,6 +35,8 @@ enum Command {
     Sunion,
     Sinter,
     Sintercard,
+    Sunioncard,
+    Sdiffcard,
     Sdiff,
     Sunionstore,
     Sinterstore,
@@ -49,6 +52,7 @@ const COMMANDS: &[(&[u8], Command)] = &[
     (b"HMSET", Command::Hmset),
     (b"HSETNX", Command::Hsetnx),
     (b"HGET", Command::Hget),
+    (b"HGETDEL", Command::Hgetdel),
     (b"HMGET", Command::Hmget),
     (b"HGETALL", Command::Hgetall),
     (b"HDEL", Command::Hdel),
@@ -70,6 +74,8 @@ const COMMANDS: &[(&[u8], Command)] = &[
     (b"SUNION", Command::Sunion),
     (b"SINTER", Command::Sinter),
     (b"SINTERCARD", Command::Sintercard),
+    (b"SUNIONCARD", Command::Sunioncard),
+    (b"SDIFFCARD", Command::Sdiffcard),
     (b"SDIFF", Command::Sdiff),
     (b"SUNIONSTORE", Command::Sunionstore),
     (b"SINTERSTORE", Command::Sinterstore),
@@ -94,10 +100,11 @@ impl Command {
             Hset | Hmset => count >= 4 && count.is_multiple_of(2),
             Hsetnx | Hincrby | Hincrbyfloat => count == 4,
             Hget | Hexists | Hstrlen | Sismember => count == 3,
+            Hgetdel => count >= 5,
             Hmget | Hdel | Sadd | Srem | Smismember => count >= 3,
             Hgetall | Hlen | Hkeys | Hvals | Smembers | Scard => count == 2,
             Sunion | Sinter | Sdiff => count >= 2,
-            Sintercard => count >= 3,
+            Sintercard | Sunioncard | Sdiffcard => count >= 3,
             Sunionstore | Sinterstore | Sdiffstore => count >= 3,
             Smove => count == 4,
             Spop | Srandmember => count == 2 || count == 3,
@@ -113,6 +120,7 @@ impl Command {
                 | Self::Hmset
                 | Self::Hsetnx
                 | Self::Hdel
+                | Self::Hgetdel
                 | Self::Hincrby
                 | Self::Hincrbyfloat
                 | Self::Sadd
@@ -254,7 +262,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
     Some(match kind {
         Sadd | Srem | Sismember | Smismember | Smembers | Scard | Sunion | Sinter | Sdiff
         | Sunionstore | Sinterstore | Sdiffstore | Smove | Spop | Srandmember | Sscan
-        | Sintercard => execute_set(kind, command, store),
+        | Sintercard | Sunioncard | Sdiffcard => execute_set(kind, command, store),
         _ => execute_hash(kind, command, store),
     })
 }
@@ -296,6 +304,46 @@ fn execute_hash(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     };
     match kind {
         Hget => optional_bulk(hash.and_then(|hash| hash.get(&command[2]))),
+        Hgetdel => {
+            if !command[2].eq_ignore_ascii_case(b"FIELDS") {
+                return protocol::error(
+                    "Mandatory argument FIELDS is missing or not at the right position",
+                );
+            }
+            let Some(count) = signed_integer(&command[3]).filter(|count| *count > 0) else {
+                return protocol::error("Number of fields must be a positive integer");
+            };
+            let fields = &command[4..];
+            if count as u64 != fields.len() as u64 {
+                return protocol::error(
+                    "The `numfields` parameter must match the number of arguments",
+                );
+            }
+            let mut response = format!("*{count}\r\n").into_bytes();
+            let Some(Entry {
+                value: Value::Hash(hash),
+                ..
+            }) = entries.get_mut(key)
+            else {
+                for _ in fields {
+                    response.extend(b"$-1\r\n");
+                }
+                return response;
+            };
+            let mut changed = false;
+            for field in fields {
+                let value = hash.remove_field(field);
+                changed |= value.is_some();
+                response.extend(optional_bulk(value.as_ref()));
+            }
+            if hash.is_empty() {
+                entries.remove(key);
+            }
+            if changed {
+                mark_modified(store, key);
+            }
+            response
+        }
         Hmget => {
             let mut response = format!("*{}\r\n", command.len() - 2).into_bytes();
             for field in &command[2..] {
@@ -494,9 +542,84 @@ fn random_members(set: &HashSet<Vec<u8>>, count: usize) -> Vec<Vec<u8>> {
     members
 }
 
+fn union_or_diff_count(
+    kind: Command,
+    command: &[Vec<u8>],
+    entries: &mut HashMap<Vec<u8>, Entry>,
+) -> Result<usize, Vec<u8>> {
+    let Some(numkeys) = signed_integer(&command[1]).filter(|count| *count > 0) else {
+        return Err(protocol::error("numkeys should be greater than 0"));
+    };
+    if numkeys as u64 > (command.len() - 2) as u64 {
+        return Err(protocol::error(
+            "Number of keys can't be greater than number of args",
+        ));
+    }
+    let (keys, mut options) = command[2..].split_at(numkeys as usize);
+    let mut limit = usize::MAX;
+    while let Some((option, rest)) = options.split_first() {
+        if matches!(kind, Command::Sunioncard) && option.eq_ignore_ascii_case(b"APPROX") {
+            return Err(protocol::error("SUNIONCARD APPROX is not supported"));
+        }
+        let Some((value, tail)) = rest
+            .split_first()
+            .filter(|_| option.eq_ignore_ascii_case(b"LIMIT"))
+        else {
+            return Err(protocol::error("syntax error"));
+        };
+        let Some(count) = signed_integer(value).filter(|count| *count >= 0) else {
+            return Err(protocol::error("LIMIT can't be negative"));
+        };
+        limit = if count == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(count).unwrap_or(usize::MAX)
+        };
+        options = tail;
+    }
+    for key in keys {
+        remove_expired(entries, key);
+    }
+    let mut sets = Vec::with_capacity(keys.len());
+    for key in keys {
+        match entries.get(key).map(|entry| &entry.value) {
+            Some(Value::Set(set)) => sets.push(Some(set)),
+            None => sets.push(None),
+            Some(_) => return Err(wrong_type()),
+        }
+    }
+    if matches!(kind, Command::Sdiffcard) {
+        return Ok(sets[0].map_or(0, |first| {
+            first
+                .iter()
+                .filter(|member| sets[1..].iter().flatten().all(|set| !set.contains(*member)))
+                .take(limit)
+                .count()
+        }));
+    }
+    let mut sets = sets.into_iter().flatten().peekable();
+    let Some(first) = sets.next() else {
+        return Ok(0);
+    };
+    if first.len() >= limit || sets.peek().is_none() {
+        return Ok(first.len().min(limit));
+    }
+    let mut unique = HashSet::new();
+    for member in std::iter::once(first).chain(sets).flatten() {
+        if unique.insert(member) && unique.len() == limit {
+            break;
+        }
+    }
+    Ok(unique.len())
+}
+
 fn execute_set(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     use Command::*;
     let mut entries = store.entries.lock().unwrap();
+    if matches!(kind, Sunioncard | Sdiffcard) {
+        return union_or_diff_count(kind, command, &mut entries)
+            .map_or_else(|error| error, |count| integer(count as i64));
+    }
     if matches!(kind, Sintercard) {
         let numkeys = match protocol::parse_int(&command[1])
             .and_then(|value| usize::try_from(value).ok())

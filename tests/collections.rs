@@ -16,6 +16,81 @@ fn wrong_type() -> Reply {
 }
 
 #[test]
+fn hgetdel_returns_binary_fields_in_order_and_removes_the_last_field() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"HSET", b"h", b"a\0", b"one\0", b"b", b"two"]),
+        integer(2)
+    );
+    assert_eq!(watcher.call(&[b"WATCH", b"h"]), ok());
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"FIELDS", b"2", b"a\0"]),
+        Reply::Error(b"ERR The `numfields` parameter must match the number of arguments".to_vec())
+    );
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"fields", b"3", b"a\0", b"a\0", b"missing"]),
+        array(vec![bulk(b"one\0"), Reply::Bulk(None), Reply::Bulk(None)])
+    );
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"HLEN", b"h"]), queued());
+    assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"FIELDS", b"1", b"b"]),
+        array(vec![bulk(b"two")])
+    );
+    assert_eq!(c.call(&[b"EXISTS", b"h"]), integer(0));
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"FIELDS", b"1", b"b"]),
+        array(vec![Reply::Bulk(None)])
+    );
+    assert_eq!(c.call(&[b"SET", b"h", b"string"]), ok());
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"BAD", b"0", b"a"]),
+        wrong_type()
+    );
+}
+
+#[test]
+fn set_union_and_difference_cardinality_support_limits_and_validate_all_keys() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"SADD", b"a", b"1\0", b"2", b"3"]), integer(3));
+    assert_eq!(c.call(&[b"SADD", b"b", b"3", b"4"]), integer(2));
+    assert_eq!(c.call(&[b"SET", b"string", b"x"]), ok());
+    for (name, count) in [(b"SUNIONCARD".as_slice(), 4), (b"SDIFFCARD", 2)] {
+        assert_eq!(c.call(&[name, b"2", b"a", b"b"]), integer(count));
+        assert_eq!(
+            c.call(&[name, b"2", b"a", b"b", b"LIMIT", b"0"]),
+            integer(count)
+        );
+        assert_eq!(
+            c.call(&[name, b"2", b"a", b"b", b"LIMIT", b"3", b"limit", b"1"]),
+            integer(1)
+        );
+        assert_eq!(
+            c.call(&[name, b"2", b"a", b"string", b"LIMIT", b"1"]),
+            wrong_type()
+        );
+        assert_eq!(
+            c.call(&[name, b"3", b"a", b"b"]),
+            Reply::Error(b"ERR Number of keys can't be greater than number of args".to_vec())
+        );
+        assert_eq!(
+            c.call(&[name, b"1", b"a", b"LIMIT", b"-1"]),
+            Reply::Error(b"ERR LIMIT can't be negative".to_vec())
+        );
+    }
+    assert_eq!(c.call(&[b"SDIFFCARD", b"2", b"missing", b"a"]), integer(0));
+    assert_eq!(c.call(&[b"SUNIONCARD", b"2", b"missing", b"a"]), integer(3));
+    assert_eq!(
+        c.call(&[b"SUNIONCARD", b"1", b"a", b"APPROX"]),
+        Reply::Error(b"ERR SUNIONCARD APPROX is not supported".to_vec())
+    );
+}
+
+#[test]
 fn hash_field_expiry_reports_per_field_results_and_errors() {
     let server = common::Server::start();
     let mut c = Client::new(&server);
