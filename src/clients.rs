@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
+
+// Winsock shutdown can leave a read pending on another thread. Bound the
+// wait there so the connection handler can see the kill flag and clean up.
+const READ_POLL: Option<Duration> = if cfg!(windows) {
+    Some(Duration::from_millis(200))
+} else {
+    None
+};
 
 #[derive(Default)]
 pub struct Registry(Mutex<HashMap<u64, Arc<LiveClient>>>);
@@ -82,11 +90,40 @@ impl Registration<'_> {
             .set_read_timeout(Some(Duration::from_millis(1)))?;
         Ok(DisconnectProbe(&self.client))
     }
+
+    pub fn reader(&self) -> io::Result<SocketReader<'_>> {
+        self.client.socket.set_read_timeout(READ_POLL)?;
+        Ok(SocketReader(&self.client))
+    }
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         self.registry.0.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub struct SocketReader<'a>(&'a LiveClient);
+
+impl Read for SocketReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !self.0.killed.load(Ordering::Relaxed) {
+            match (&self.0.socket).read(buf) {
+                // Retry inside Read so a timeout in the middle of a RESP
+                // frame preserves parser progress and the bytes already read.
+                Err(error)
+                    if READ_POLL.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    continue
+                }
+                result => return result,
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -123,9 +160,8 @@ impl DisconnectProbe<'_> {
 
 impl Drop for DisconnectProbe<'_> {
     fn drop(&mut self) {
-        // Clones share the socket option; restore blocking reads before the
-        // command loop reads another request on this connection.
-        let _ = self.0.socket.set_read_timeout(None);
+        // Clones share the timeout. Restore the command reader's setting.
+        let _ = self.0.socket.set_read_timeout(READ_POLL);
     }
 }
 

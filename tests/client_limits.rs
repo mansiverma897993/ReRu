@@ -241,3 +241,15 @@ fn client_kill_cleans_up_subscriptions_and_blocking_waits() {
         Reply::Bulk(Some(b"keep".to_vec()))
     );
 }
+
+#[test]
+fn idle_read_cancellation_preserves_slow_split_requests() {
+    let server = Server::start();
+    let mut socket = server.connect().unwrap();
+    socket.write_all(b"*2\r\n$4\r\nECHO\r\n$4\r\nsl").unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    socket.write_all(b"ow\r\n").unwrap();
+    let mut reply = [0; 10];
+    socket.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"$4\r\nslow\r\n");
+}
