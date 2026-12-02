@@ -19,6 +19,11 @@ ReRu is a single binary with a deliberately small runtime:
   (`SharedStore::changed`) instead of an async reactor. While waiting, a bounded
   socket peek checks for disconnects without consuming request bytes or adding
   monitor threads.
+- **One registry of live sockets.** `CLIENT KILL` marks matching connections
+  for cancellation and shuts down their sockets. Blocked commands check the
+  mark after acquiring the command gate. A matching caller shuts down through
+  normal connection cleanup after sending its reply. Windows uses a short read
+  timeout to check cancellation even if socket shutdown leaves a read pending.
 
 The tradeoff is intentional: the code stays readable at the cost of one OS
 thread per connection. See [Project status](../README.md#project-status).

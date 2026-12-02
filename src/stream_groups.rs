@@ -588,6 +588,9 @@ pub fn blocking_read(
             return Ok(b"*-1\r\n".to_vec());
         }
         let gate = store.command_gate.lock().unwrap();
+        if probe.killed() {
+            return Ok(b"*-1\r\n".to_vec());
+        }
         let response = crate::execute_checked(command, store, false);
         crate::save_and_publish(store)?;
         if response != b"*-1\r\n"

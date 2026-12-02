@@ -28,6 +28,7 @@ const COMMANDS: &[&str] = &[
     "client|getname",
     "client|id",
     "client|info",
+    "client|kill",
     "client|reply",
     "client|setinfo",
     "client|setname",
@@ -298,7 +299,7 @@ fn metadata(name: &str) -> Metadata {
         | "zpopmin" | "zpopmax" | "pfadd" | "pfcount" | "pfmerge" | "scan" | "touch" | "mget"
         | "del" | "unlink" | "exists" | "watch" | "sunion" | "sinter" | "sdiff" | "bitcount"
         | "bitfield" | "bitfield_ro" | "command|info" => -2,
-        "set" | "mset" | "msetnx" | "lcs" => -3,
+        "set" | "mset" | "msetnx" | "lcs" | "client|kill" => -3,
         "setex" | "psetex" | "setrange" | "setbit" | "xgroup|destroy" => 4,
         "hset" | "hmset" | "zadd" => -4,
         "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "hsetex" => -6,
@@ -344,15 +345,15 @@ fn metadata(name: &str) -> Metadata {
         "command" | "command|count" | "command|info" | "acl" | "acl|whoami" | "auth" | "asking"
         | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
         | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|getname"
-        | "client|id" | "client|info" | "client|reply" | "client|setinfo" | "client|setname"
-        | "config" | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize"
-        | "echo" | "exec" | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave"
-        | "multi" | "object" | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish"
-        | "quit" | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time"
-        | "unwatch" | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
-        | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
-        | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"
-        | "zdiff" | "zinter" | "zunion" | "memory" => (0, 0, 0),
+        | "client|id" | "client|info" | "client|kill" | "client|reply" | "client|setinfo"
+        | "client|setname" | "config" | "config|get" | "config|resetstat" | "config|set"
+        | "discard" | "dbsize" | "echo" | "exec" | "flushall" | "flushdb" | "hello" | "info"
+        | "keys" | "lastsave" | "multi" | "object" | "ping" | "pubsub" | "punsubscribe"
+        | "psubscribe" | "publish" | "quit" | "randomkey" | "reset" | "save" | "scan"
+        | "select" | "subscribe" | "time" | "unwatch" | "unsubscribe" | "xread" | "xreadgroup"
+        | "latency" | "latency|history" | "latency|latest" | "latency|reset" | "xgroup"
+        | "xinfo" | "lmpop" | "blmpop" | "zmpop" | "bzmpop" | "sintercard" | "sunioncard"
+        | "sdiffcard" | "zintercard" | "zdiff" | "zinter" | "zunion" | "memory" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),
