@@ -481,15 +481,17 @@ fn serve_replica(
         }
         let snapshot = persistence::encode(&store.entries.lock().unwrap())?;
         let bytes = replication::encode(&snapshot, None)?;
+        client.mark_replica();
         store.replicas.lock().unwrap().push(sender);
         bytes
     };
     write_snapshot_frame(&mut stream, &initial)?;
+    let probe = client.disconnect_probe()?;
     while !client.killed() {
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(snapshot) => write_snapshot_frame(&mut stream, &snapshot)?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if !probe.disconnected() => continue,
+            Err(_) => break,
         }
     }
     Ok(())
@@ -1894,10 +1896,12 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         if command.is_empty() {
             continue;
         }
+        client.record_command(command_table::activity_name(&command));
         let replies_were_off = session.replies_off();
         let reply_enabled = session.begin_command();
         let is_reply_action = connection::Session::is_reply_action(&command);
         let allow_asking = asking;
+        let starts_transaction = command[0].eq_ignore_ascii_case(b"MULTI");
         let ends_transaction =
             command[0].eq_ignore_ascii_case(b"EXEC") || command[0].eq_ignore_ascii_case(b"DISCARD");
         if !command[0].eq_ignore_ascii_case(b"ASKING")
@@ -1931,11 +1935,12 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 break;
             }
             transaction = None;
+            client.set_queued(None);
             transaction_error = false;
             asking = false;
             watches.clear();
             subscription.reset();
-            session.reset();
+            session.reset(&client);
             authenticated = !store.auth.required();
             if reply_enabled || replies_were_off {
                 subscription.write(b"+RESET\r\n")?;
@@ -2153,9 +2158,12 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                                     reply.extend(protocol::bulk(payload));
                                     reply
                                 }
-                            } else if let Some(response) =
-                                session.execute(&queued_command, &store, &mut authenticated)
-                            {
+                            } else if let Some(response) = session.execute(
+                                &queued_command,
+                                &store,
+                                &client,
+                                &mut authenticated,
+                            ) {
                                 response
                             } else {
                                 execute_checked(&queued_command, &store, false)
@@ -2199,6 +2207,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                         error
                     } else {
                         queued.push(command);
+                        client.set_queued(Some(queued.len()));
                         b"+QUEUED\r\n".to_vec()
                     }
                 }
@@ -2236,7 +2245,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 break;
             }
             let mut response = session
-                .execute(&command, &store, &mut authenticated)
+                .execute(&command, &store, &client, &mut authenticated)
                 .unwrap_or_else(|| {
                     if let Some(error) = store.cluster.as_ref().and_then(|cluster| {
                         cluster.route(&command, &store.entries.lock().unwrap(), allow_asking)
@@ -2255,6 +2264,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         };
         if ends_transaction {
             asking = false;
+        }
+        if starts_transaction || ends_transaction {
+            client.set_queued(transaction.as_ref().map(Vec::len));
         }
         store.latency.record(latency_started);
         if !replied_early

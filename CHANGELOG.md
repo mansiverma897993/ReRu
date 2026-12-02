@@ -17,6 +17,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `CLIENT LIST` with live connection fields, client ID filters, and type
+  filters for regular clients, subscribers, and connected ReRu replicas.
+
 - Added `CLIENT KILL` to disconnect matching clients by ID or peer address,
   with `SKIPME` and cleanup for subscriptions, watches and blocked commands.
 

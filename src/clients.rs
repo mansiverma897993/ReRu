@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
@@ -20,9 +20,33 @@ const READ_POLL: Option<Duration> = if cfg!(windows) {
 pub struct Registry(Mutex<HashMap<u64, Arc<LiveClient>>>);
 
 struct LiveClient {
+    id: u64,
     peer: String,
+    local: SocketAddr,
+    created: Instant,
     socket: TcpStream,
     killed: AtomicBool,
+    activity: Mutex<Activity>,
+}
+
+struct Activity {
+    name: String,
+    last_command: &'static str,
+    last_activity: Instant,
+    queued: Option<usize>,
+    replica: bool,
+}
+
+pub struct ClientSnapshot {
+    pub id: u64,
+    pub peer: String,
+    pub local: SocketAddr,
+    pub name: String,
+    pub age: u64,
+    pub idle: u64,
+    pub last_command: &'static str,
+    pub queued: Option<usize>,
+    pub replica: bool,
 }
 
 pub struct Registration<'a> {
@@ -36,12 +60,24 @@ impl Registry {
         &self,
         id: u64,
         peer: SocketAddr,
+        local: SocketAddr,
         socket: &TcpStream,
     ) -> io::Result<Registration<'_>> {
+        let now = Instant::now();
         let client = Arc::new(LiveClient {
+            id,
             peer: peer.to_string(),
+            local,
+            created: now,
             socket: socket.try_clone()?,
             killed: AtomicBool::new(false),
+            activity: Mutex::new(Activity {
+                name: String::new(),
+                last_command: "NULL",
+                last_activity: now,
+                queued: None,
+                replica: false,
+            }),
         });
         self.0.lock().unwrap().insert(id, Arc::clone(&client));
         Ok(Registration {
@@ -49,6 +85,43 @@ impl Registry {
             id,
             client,
         })
+    }
+
+    pub fn snapshots(&self, ids: Option<&[u64]>) -> Vec<ClientSnapshot> {
+        let mut clients: Vec<_> = {
+            let clients = self.0.lock().unwrap();
+            match ids {
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(|id| clients.get(id).cloned())
+                    .collect(),
+                None => clients.values().cloned().collect(),
+            }
+        };
+        if ids.is_none() {
+            clients.sort_unstable_by_key(|client| client.id);
+        }
+        let now = Instant::now();
+        clients
+            .iter()
+            .filter(|client| !client.killed.load(Ordering::Relaxed))
+            .map(|client| {
+                let activity = client.activity.lock().unwrap();
+                ClientSnapshot {
+                    id: client.id,
+                    peer: client.peer.clone(),
+                    local: client.local,
+                    name: activity.name.clone(),
+                    age: now.saturating_duration_since(client.created).as_secs(),
+                    idle: now
+                        .saturating_duration_since(activity.last_activity)
+                        .as_secs(),
+                    last_command: activity.last_command,
+                    queued: activity.queued,
+                    replica: activity.replica,
+                }
+            })
+            .collect()
     }
 
     pub fn kill(
@@ -82,6 +155,30 @@ impl Registry {
 impl Registration<'_> {
     pub fn killed(&self) -> bool {
         self.client.killed.load(Ordering::Relaxed)
+    }
+
+    pub fn record_command(&self, name: &'static str) {
+        let mut activity = self.client.activity.lock().unwrap();
+        activity.last_command = name;
+        activity.last_activity = Instant::now();
+    }
+
+    pub fn set_queued(&self, count: Option<usize>) {
+        self.client.activity.lock().unwrap().queued = count;
+    }
+
+    pub fn mark_replica(&self) {
+        self.client.activity.lock().unwrap().replica = true;
+    }
+
+    pub fn name(&self) -> String {
+        self.client.activity.lock().unwrap().name.clone()
+    }
+
+    pub fn set_name(&self, name: &[u8]) {
+        let mut activity = self.client.activity.lock().unwrap();
+        activity.name.clear();
+        activity.name.push_str(&String::from_utf8_lossy(name));
     }
 
     pub fn disconnect_probe(&self) -> io::Result<DisconnectProbe<'_>> {
