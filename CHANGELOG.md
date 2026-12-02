@@ -17,6 +17,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `CLIENT KILL` to disconnect matching clients by ID or peer address,
+  with `SKIPME` and cleanup for subscriptions, watches and blocked commands.
+
 - Added `HGETDEL` and exact `SUNIONCARD` and `SDIFFCARD` with `LIMIT`.
 
 - Added `MEMORY USAGE key [SAMPLES count]`, which reports ReRu's logical

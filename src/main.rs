@@ -87,6 +87,7 @@ struct SharedStore {
     expiry: expiry::Expiry,
     latency: latency::Monitor,
     clients: Arc<clients::Limits>,
+    client_registry: clients::Registry,
     pubsub: pubsub::Hub,
     cluster: Option<cluster::Cluster>,
 }
@@ -196,6 +197,10 @@ type Store = Arc<SharedStore>;
 
 fn connection_closed(probe: Option<&clients::DisconnectProbe>) -> bool {
     probe.is_some_and(clients::DisconnectProbe::disconnected)
+}
+
+fn client_killed(probe: Option<&clients::DisconnectProbe>) -> bool {
+    probe.is_some_and(clients::DisconnectProbe::killed)
 }
 
 // Keep the dataset lock in the Condvar wait, but wake often enough to detect
@@ -460,21 +465,32 @@ fn write_snapshot_frame(stream: &mut TcpStream, snapshot: &[u8]) -> io::Result<(
     stream.write_all(snapshot)
 }
 
-fn serve_replica(mut stream: TcpStream, store: &Store) -> io::Result<()> {
+fn serve_replica(
+    mut stream: TcpStream,
+    store: &Store,
+    client: &clients::Registration<'_>,
+) -> io::Result<()> {
     // Replica frames are written with a single write_all, so give the link a
     // generous timeout instead of the short client reply timeout.
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let (sender, receiver) = mpsc::sync_channel::<Arc<[u8]>>(8);
     let initial = {
         let _gate = store.command_gate.lock().unwrap();
+        if client.killed() {
+            return Ok(());
+        }
         let snapshot = persistence::encode(&store.entries.lock().unwrap())?;
         let bytes = replication::encode(&snapshot, None)?;
         store.replicas.lock().unwrap().push(sender);
         bytes
     };
     write_snapshot_frame(&mut stream, &initial)?;
-    for snapshot in receiver {
-        write_snapshot_frame(&mut stream, &snapshot)?;
+    while !client.killed() {
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(snapshot) => write_snapshot_frame(&mut stream, &snapshot)?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
     Ok(())
 }
@@ -951,6 +967,9 @@ fn zpop_command(
             return b"*-1\r\n".to_vec();
         }
         let gate = (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
+        if client_killed(probe) {
+            return b"*-1\r\n".to_vec();
+        }
         let mut entries = store.entries.lock().unwrap();
         if let Some(response) = try_zpop(&mut entries, &options, store, recheck) {
             return response;
@@ -1008,6 +1027,9 @@ fn blocking_move(
             return b"*-1\r\n".to_vec();
         }
         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+        if client_killed(probe) {
+            return b"*-1\r\n".to_vec();
+        }
         let mut entries = store.entries.lock().unwrap();
         remove_expired(&mut entries, &command[1]);
         let available = match entries.get(&command[1]).map(|entry| &entry.value) {
@@ -1483,6 +1505,9 @@ fn execute_command(
                             break b"*-1\r\n".to_vec();
                         }
                         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                        if client_killed(probe) {
+                            break b"*-1\r\n".to_vec();
+                        }
                         let mut entries = store.entries.lock().unwrap();
                         if let Some(response) = try_blocking_pop(
                             &mut entries,
@@ -1525,6 +1550,9 @@ fn execute_command(
                     }
                     let gate =
                         (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
+                    if client_killed(probe) {
+                        break b"*-1\r\n".to_vec();
+                    }
                     let mut entries = store.entries.lock().unwrap();
                     if let Some(response) = try_multi_pop(&mut entries, &options, store, recheck) {
                         break response;
@@ -1824,15 +1852,10 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
     if valid {
         Ok(())
     } else {
-        let lower = if name.eq_ignore_ascii_case(b"CLIENT")
-            && command
-                .get(1)
-                .is_some_and(|sub| sub.eq_ignore_ascii_case(b"REPLY"))
-        {
-            "client|reply".to_string()
-        } else {
-            String::from_utf8_lossy(name).to_ascii_lowercase()
-        };
+        let lower = connection::client_subcommand_name(command).map_or_else(
+            || String::from_utf8_lossy(name).to_ascii_lowercase(),
+            str::to_owned,
+        );
         Err(protocol::error(&format!(
             "wrong number of arguments for '{lower}' command"
         )))
@@ -1841,28 +1864,33 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
 
 fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
     let mut session = connection::Session::new(&stream)?;
+    let client = session.register(&store, &stream)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     stream.set_write_timeout(Some(Duration::from_millis(20)))?;
     let subscription = store
         .pubsub
-        .connect(Arc::new(Mutex::new(stream.try_clone()?)));
+        .connect(session.id(), Arc::new(Mutex::new(stream.try_clone()?)));
     let mut transaction: Option<Vec<Vec<Vec<u8>>>> = None;
     let mut transaction_error = false;
     let mut asking = false;
     let mut authenticated = !store.auth.required();
     let mut watches = ClientWatches::new(Arc::clone(&store));
-    loop {
+    while !client.killed() {
         let command = match protocol::read_command(&mut reader) {
             Ok(Some(command)) => command,
             Ok(None) => break,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if client.killed() => break,
             Err(error) => {
                 let reason = protocol::error_reason(&error);
                 let _ = subscription.write(format!("-ERR Protocol error: {reason}\r\n").as_bytes());
                 break;
             }
         };
+        if client.killed() {
+            break;
+        }
         if command.is_empty() {
             continue;
         }
@@ -1899,6 +1927,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 continue;
             }
             let _gate = store.command_gate.lock().unwrap();
+            if client.killed() {
+                break;
+            }
             transaction = None;
             transaction_error = false;
             asking = false;
@@ -1918,7 +1949,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 ))?;
                 continue;
             }
-            return serve_replica(stream, &store);
+            return serve_replica(stream, &store, &client);
         }
         if command[0].eq_ignore_ascii_case(b"QUIT") {
             // QUIT has arity -1 in Redis: extra arguments are ignored.
@@ -1929,6 +1960,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         }
         if pubsub::is_subscription_command(&command) && transaction.is_none() {
             let _gate = store.command_gate.lock().unwrap();
+            if client.killed() {
+                break;
+            }
             subscription.change(&command)?;
             continue;
         }
@@ -1948,15 +1982,10 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     subscription.write(&reply)?;
                 }
             } else {
-                let name = if command[0].eq_ignore_ascii_case(b"CLIENT")
-                    && command
-                        .get(1)
-                        .is_some_and(|sub| sub.eq_ignore_ascii_case(b"REPLY"))
-                {
-                    "client|reply".to_string()
-                } else {
-                    String::from_utf8_lossy(&command[0]).to_ascii_lowercase()
-                };
+                let name = connection::client_subcommand_name(&command).map_or_else(
+                    || String::from_utf8_lossy(&command[0]).to_ascii_lowercase(),
+                    str::to_owned,
+                );
                 let reason = format!(
                     "Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
                 );
@@ -2025,6 +2054,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 protocol::error("WATCH inside MULTI is not allowed")
             } else {
                 let _gate = store.command_gate.lock().unwrap();
+                if client.killed() {
+                    break;
+                }
                 watches.watch(&command[1..]);
                 b"+OK\r\n".to_vec()
             }
@@ -2070,6 +2102,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     b"-EXECABORT Transaction discarded because of previous errors.\r\n".to_vec()
                 } else {
                     let _gate = store.command_gate.lock().unwrap();
+                    if client.killed() {
+                        break;
+                    }
                     let route_error = store.cluster.as_ref().and_then(|cluster| {
                         cluster.route_commands(
                             queued.iter().map(Vec::as_slice),
@@ -2173,7 +2208,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 }
             }
         } else if command[0].eq_ignore_ascii_case(b"XREADGROUP") {
-            let probe = clients::DisconnectProbe::new(&stream)?;
+            let probe = client.disconnect_probe()?;
             stream_groups::blocking_read(&command, &store, &probe)?
         } else if command[0].eq_ignore_ascii_case(b"BLPOP")
             || command[0].eq_ignore_ascii_case(b"BRPOP")
@@ -2185,7 +2220,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             || command[0].eq_ignore_ascii_case(b"BZPOPMAX")
             || command[0].eq_ignore_ascii_case(b"XREAD")
         {
-            let probe = clients::DisconnectProbe::new(&stream)?;
+            let probe = client.disconnect_probe()?;
             let mut response = execute_command(&command, &store, true, Some(&probe));
             record_write(&store, &command, &response);
             if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
@@ -2197,6 +2232,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             response
         } else {
             let _gate = store.command_gate.lock().unwrap();
+            if client.killed() {
+                break;
+            }
             let mut response = session
                 .execute(&command, &store, &mut authenticated)
                 .unwrap_or_else(|| {
@@ -2400,6 +2438,7 @@ fn main() -> io::Result<()> {
         expiry: expiry::Expiry::default(),
         latency: latency::Monitor::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
+        client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),
         auth: auth::Settings::new(requirepass),
         pubsub: pubsub::Hub::default(),

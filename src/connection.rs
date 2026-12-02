@@ -36,10 +36,25 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
             Some(b"SETNAME") => command.len() == 3,
             Some(b"SETINFO") => command.len() == 4,
             Some(b"REPLY") => command.len() == 3,
+            Some(b"KILL") => command.len() >= 3,
             _ => false,
         },
         _ => return None,
     })
+}
+
+pub fn client_subcommand_name(command: &[Vec<u8>]) -> Option<&'static str> {
+    if !command[0].eq_ignore_ascii_case(b"CLIENT") {
+        return None;
+    }
+    let subcommand = command.get(1)?;
+    if subcommand.eq_ignore_ascii_case(b"KILL") {
+        Some("client|kill")
+    } else if subcommand.eq_ignore_ascii_case(b"REPLY") {
+        Some("client|reply")
+    } else {
+        None
+    }
 }
 
 fn valid_text(value: &[u8]) -> bool {
@@ -61,6 +76,18 @@ impl Session {
             created: Instant::now(),
             reply_mode: ReplyMode::On,
         })
+    }
+
+    pub fn register<'a>(
+        &self,
+        store: &'a Store,
+        socket: &TcpStream,
+    ) -> io::Result<crate::clients::Registration<'a>> {
+        store.client_registry.register(self.id, self.peer, socket)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn reset(&mut self) {
@@ -112,13 +139,10 @@ impl Session {
     ) -> Option<Vec<u8>> {
         let valid = valid_arity(c)?;
         if !valid {
-            if c[0].eq_ignore_ascii_case(b"CLIENT")
-                && c.get(1)
-                    .is_some_and(|sub| sub.eq_ignore_ascii_case(b"REPLY"))
-            {
-                return Some(protocol::error(
-                    "wrong number of arguments for 'client|reply' command",
-                ));
+            if let Some(name) = client_subcommand_name(c) {
+                return Some(protocol::error(&format!(
+                    "wrong number of arguments for '{name}' command"
+                )));
             }
             return Some(protocol::error(
                 "wrong number of arguments or unsupported connection subcommand",
@@ -162,6 +186,7 @@ impl Session {
                     }
                     _ => protocol::error("syntax error"),
                 },
+                b"KILL" => self.kill(&c[2..], store),
                 b"INFO" => protocol::bulk(format!(
                     "id={} addr={} laddr={} name={} age={} db=0 user=default resp=2 lib-name={} lib-ver={}\n",
                     self.id, self.peer, self.local, String::from_utf8_lossy(&self.name),
@@ -174,6 +199,50 @@ impl Session {
             protocol::error("RESET must execute in the connection handler")
         };
         Some(reply)
+    }
+
+    fn kill(&self, args: &[Vec<u8>], store: &Store) -> Vec<u8> {
+        let (id, addr, skip_me) = if let [legacy_addr] = args {
+            (None, Some(legacy_addr.as_slice()), false)
+        } else {
+            let mut id = None;
+            let mut addr = None;
+            let mut skip_me = true;
+            for filter in args.chunks(2) {
+                let [name, value] = filter else {
+                    return protocol::error("syntax error");
+                };
+                match name.to_ascii_uppercase().as_slice() {
+                    b"ID" => {
+                        let Some(number) = protocol::parse_int(value)
+                            .filter(|number| *number > 0 && number.to_string().as_bytes() == value)
+                        else {
+                            return protocol::error("client-id should be greater than 0");
+                        };
+                        id = Some(number as u64);
+                    }
+                    b"ADDR" => addr = Some(value.as_slice()),
+                    b"SKIPME" if value.eq_ignore_ascii_case(b"YES") => skip_me = true,
+                    b"SKIPME" if value.eq_ignore_ascii_case(b"NO") => skip_me = false,
+                    _ => return protocol::error("syntax error"),
+                }
+            }
+            (id, addr, skip_me)
+        };
+        let killed = store.client_registry.kill(self.id, id, addr, skip_me);
+        if !killed.is_empty() {
+            store.pubsub.clear_subscriptions(&killed);
+            store.changed.notify_all();
+        }
+        if args.len() == 1 {
+            if killed.is_empty() {
+                protocol::error("No such client")
+            } else {
+                b"+OK\r\n".to_vec()
+            }
+        } else {
+            format!(":{}\r\n", killed.len()).into_bytes()
+        }
     }
 
     fn hello(&mut self, c: &[Vec<u8>], store: &Store, authenticated: &mut bool) -> Vec<u8> {

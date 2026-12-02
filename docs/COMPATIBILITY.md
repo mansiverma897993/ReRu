@@ -7,7 +7,7 @@ tests; it does not certify complete compatibility with Redis.
 
 | Area | Commands | Current scope |
 | --- | --- | --- |
-| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT REPLY` | RESP2 handshake, optional inline authentication/name, database 0 selection, socket metadata, reply suppression and context reset |
+| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT KILL`, `CLIENT REPLY` | RESP2 handshake, optional inline authentication/name, database 0 selection, socket metadata, targeted disconnects, reply suppression and context reset |
 | Strings/cache | `SET`, `GET`, `INCR`, `GETEX`, `GETDEL`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`, `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS` | Binary values; SET NX/XX/GET/EX/PX/EXAT/PXAT/KEEPTTL; GETEX expiry/PERSIST; multi-key access, numeric arithmetic and byte ranges; longest common subsequence with LEN/IDX/MINMATCHLEN/WITHMATCHLEN |
 | Lists | `RPUSH`, `LPUSH`, `LPUSHX`, `RPUSHX`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LINSERT`, `LTRIM`, `LREM`, `LPOS`, `LPOP`, `RPOP`, `RPOPLPUSH`, `LMOVE`, `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `LMPOP`, `BLMPOP` | Multiple elements, negative indexes, edits, moves, position search, single/multi-key blocking pops and moves with timeout |
 | Streams | `XADD`, `XRANGE`, `XREVRANGE`, `XREAD`, `XLEN`, `XDEL`, `XTRIM`, `XGROUP CREATE`, `XGROUP SETID`, `XGROUP DESTROY`, `XGROUP CREATECONSUMER`, `XGROUP DELCONSUMER`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO GROUPS`, `XINFO CONSUMERS`, `XINFO STREAM`, `XSETID` | IDs, ranges, deletion, exact trimming, blocking reads, consumer groups, pending entries, acknowledgement, claiming and diagnostics; XADD NOMKSTREAM/MAXLEN/MINID. XRANGE with COUNT 0 or a negative count returns a null array for an existing stream and an empty array for a missing key; XREAD/XREADGROUP treat COUNT 0 or a negative count as unlimited |
@@ -44,7 +44,7 @@ entries, and `COMMAND COUNT` counts those entries. Redis documents
 [`COMMAND COUNT`](https://redis.io/docs/latest/commands/command-count/), and
 [`COMMAND INFO`](https://redis.io/docs/latest/commands/command-info/).
 
-ReRu lists **242 commands and subcommands**. Of these, **236 match (51.4%)** the
+ReRu lists **243 commands and subcommands**. Of these, **237 match (51.6%)** the
 459 entries in the pinned Redis 8.10.2 command JSON inventory. The other six
 are vector commands absent from that inventory. This measures command names.
 Run
@@ -573,8 +573,17 @@ GETNAME returns nil when unnamed; SETNAME with an empty value clears the name.
 Names and library metadata accept printable ASCII without whitespace. SETINFO
 supports LIB-NAME and LIB-VER. INFO returns a subset: ID, peer/local addresses,
 name, age, database, default user, RESP version and library metadata. CLIENT LIST,
-KILL, UNBLOCK, TRACKING, detailed buffer metrics and other client operations
+UNBLOCK, TRACKING, detailed buffer metrics and other client operations
 remain pending. Metadata is local to the connection and is never persisted.
+
+`CLIENT KILL ID id` and `CLIENT KILL ADDR ip:port` return the number of clients
+signaled to disconnect. Filters combine, and `SKIPME yes` (the default)
+excludes the caller. With `SKIPME no`, a matching caller receives its reply
+before closing. The legacy address-only form returns OK or a missing-client
+error. Shutdown wakes blocked commands and normal connection teardown removes
+subscriptions, WATCH registrations, and the client-limit permit. The
+`TYPE`, `USER`, `LADDR`, and `MAXAGE` filters remain unsupported.
+See [CLIENT KILL](https://redis.io/docs/latest/commands/client-kill/).
 
 `CLIENT REPLY ON|OFF|SKIP` controls command replies per connection. `OFF` and
 `SKIP` produce no reply themselves; `ON` replies `+OK`. `SKIP` suppresses the

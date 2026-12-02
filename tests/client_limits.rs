@@ -5,7 +5,7 @@ mod client;
 #[allow(dead_code)]
 mod common;
 
-use client::{array, ok, Client, Reply};
+use client::{array, integer, ok, Client, Reply};
 use common::Server;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -109,4 +109,135 @@ fn runtime_limit_changes_are_atomic_and_do_not_disconnect_existing_clients() {
     );
     let mut third = Client::new(&server);
     assert_eq!(third.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+}
+
+fn client_id(client: &mut Client) -> String {
+    let Reply::Integer(id) = client.call(&[b"CLIENT", b"ID"]) else {
+        panic!("expected integer client ID");
+    };
+    id.to_string()
+}
+
+#[test]
+fn client_kill_filters_by_id_and_address_and_releases_the_client_slot() {
+    let server = Server::start_with(&["--maxclients", "3"]);
+    let mut control = Client::new(&server);
+    wait_clients(&mut control, 1);
+    let mut target = Client::new(&server);
+    let mut other = Client::new(&server);
+    let id = client_id(&mut target);
+    let other_id = client_id(&mut other);
+    let Reply::Bulk(Some(info)) = other.call(&[b"CLIENT", b"INFO"]) else {
+        panic!("expected CLIENT INFO");
+    };
+    let info = std::str::from_utf8(&info).unwrap();
+    let addr = info
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("addr="))
+        .unwrap()
+        .as_bytes();
+
+    let kill_id = &[b"CLIENT".as_slice(), b"KILL", b"ID", id.as_bytes()];
+    assert_eq!(
+        control.call(&[b"CLIENT", b"KILL", b"ID", b"0"]),
+        Reply::Error(b"ERR client-id should be greater than 0".to_vec())
+    );
+    assert_eq!(
+        control.call(&[
+            b"CLIENT",
+            b"KILL",
+            b"ID",
+            id.as_bytes(),
+            b"SKIPME",
+            b"maybe"
+        ]),
+        Reply::Error(b"ERR syntax error".to_vec())
+    );
+    assert_eq!(
+        control.call(&[b"CLIENT", b"KILL", b"ID", id.as_bytes(), b"ADDR", addr]),
+        integer(0)
+    );
+    assert_eq!(control.call(kill_id), integer(1));
+    target.assert_closed();
+    assert_eq!(control.call(kill_id), integer(0));
+    assert_eq!(other.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    wait_clients(&mut control, 2);
+    let mut replacement = Client::new(&server);
+    assert_ne!(client_id(&mut replacement), id);
+    assert_eq!(
+        control.call(&[b"CLIENT", b"KILL", b"ADDR", addr]),
+        integer(1)
+    );
+    other.assert_closed();
+    assert_eq!(
+        control.call(&[b"CLIENT", b"KILL", b"ID", other_id.as_bytes()]),
+        integer(0)
+    );
+}
+
+#[test]
+fn client_kill_skips_the_caller_by_default_and_replies_before_self_disconnect() {
+    let server = Server::start();
+    let mut caller = Client::new(&server);
+    let id = client_id(&mut caller);
+    assert_eq!(
+        caller.call(&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]),
+        integer(0)
+    );
+    assert_eq!(
+        caller.call(&[b"CLIENT", b"KILL"]),
+        Reply::Error(b"ERR wrong number of arguments for 'client|kill' command".to_vec())
+    );
+    caller.send_pipeline(&[
+        &[b"CLIENT", b"KILL", b"ID", id.as_bytes(), b"sKiPmE", b"No"],
+        &[b"SET", b"after-kill", b"ignored"],
+    ]);
+    assert_eq!(caller.read(), integer(1));
+    caller.assert_closed();
+    let mut control = Client::new(&server);
+    assert_eq!(control.call(&[b"GET", b"after-kill"]), Reply::Bulk(None));
+}
+
+#[test]
+fn client_kill_cleans_up_subscriptions_and_blocking_waits() {
+    let server = Server::start();
+    let mut control = Client::new(&server);
+    let mut subscriber = Client::new(&server);
+    let subscriber_id = client_id(&mut subscriber);
+    let channel = Reply::Bulk(Some(b"room".to_vec()));
+    assert_eq!(
+        subscriber.call(&[b"SUBSCRIBE", b"room"]),
+        array(vec![
+            Reply::Bulk(Some(b"subscribe".to_vec())),
+            Reply::Bulk(Some(b"room".to_vec())),
+            integer(1)
+        ])
+    );
+    assert_eq!(
+        control.call(&[b"PUBSUB", b"CHANNELS"]),
+        array(vec![channel])
+    );
+    assert_eq!(
+        control.call(&[b"CLIENT", b"KILL", b"ID", subscriber_id.as_bytes()]),
+        integer(1)
+    );
+    assert_eq!(control.call(&[b"PUBSUB", b"CHANNELS"]), array(vec![]));
+    subscriber.assert_closed();
+    wait_clients(&mut control, 1);
+
+    let mut blocked = Client::new(&server);
+    let blocked_id = client_id(&mut blocked);
+    assert_eq!(blocked.call(&[b"WATCH", b"queue"]), ok());
+    blocked.send(&[b"BLPOP", b"queue", b"0"]);
+    assert_eq!(
+        control.call(&[b"CLIENT", b"KILL", b"ID", blocked_id.as_bytes()]),
+        integer(1)
+    );
+    assert_eq!(control.call(&[b"RPUSH", b"queue", b"keep"]), integer(1));
+    blocked.assert_closed();
+    wait_clients(&mut control, 1);
+    assert_eq!(
+        control.call(&[b"LPOP", b"queue"]),
+        Reply::Bulk(Some(b"keep".to_vec()))
+    );
 }
