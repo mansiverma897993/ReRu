@@ -1304,25 +1304,29 @@ fn hash_expiry_deadline_range_and_ttl_rounding() {
         Reply::Array(Some(ref rows)) if matches!(rows[0], Reply::Integer(ttl) if ttl > 50_000)
     ));
 
-    // HTTL rounds the remaining time up to the next second.
-    for (millis, seconds) in [
-        ("100", 1),
-        ("999", 1),
-        ("1000", 1),
-        ("1001", 2),
-        ("1499", 2),
-        ("2001", 3),
-        ("2500", 3),
-        ("9999", 10),
-    ] {
+    // Bracket HTTL with observed millisecond TTLs. Scheduling can advance
+    // the deadline past a whole-second boundary between requests.
+    let ttl = |c: &mut Client, command: &[u8]| {
+        let Reply::Array(Some(rows)) = c.call(&[command, b"h", b"FIELDS", b"1", b"f"]) else {
+            panic!("expected one TTL result");
+        };
+        let [Reply::Integer(value)] = rows.as_slice() else {
+            panic!("expected integer TTL: {rows:?}");
+        };
+        u64::try_from(*value).expect("field should still have a live TTL")
+    };
+    for millis in ["999", "1000", "1001", "1499", "2001", "2500", "9999"] {
         assert_eq!(
             c.call(&[b"HPEXPIRE", b"h", millis.as_bytes(), b"FIELDS", b"1", b"f"]),
             array(vec![integer(1)])
         );
-        assert_eq!(
-            c.call(&[b"HTTL", b"h", b"FIELDS", b"1", b"f"]),
-            array(vec![integer(seconds)]),
-            "{millis}"
+        let before = ttl(&mut c, b"HPTTL");
+        let seconds = ttl(&mut c, b"HTTL");
+        let after = ttl(&mut c, b"HPTTL");
+        // HPTTL truncates sub-millisecond time. Include it in the upper bound.
+        assert!(
+            (after.div_ceil(1000)..=(before + 1).div_ceil(1000)).contains(&seconds),
+            "HTTL {seconds} with HPTTL readings {before} and {after} for {millis} ms"
         );
     }
 }
