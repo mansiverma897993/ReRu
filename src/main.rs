@@ -23,6 +23,7 @@ mod protocol;
 mod pubsub;
 mod rdb;
 mod replication;
+mod slowlog;
 mod sorted_sets;
 mod stream_groups;
 mod streams;
@@ -88,6 +89,7 @@ struct SharedStore {
     eviction: eviction::Eviction,
     expiry: expiry::Expiry,
     latency: latency::Monitor,
+    slowlog: slowlog::SlowLog,
     clients: Arc<clients::Limits>,
     client_registry: clients::Registry,
     pubsub: pubsub::Hub,
@@ -1233,6 +1235,9 @@ fn execute_command(
     if command[0].eq_ignore_ascii_case(b"LATENCY") {
         return store.latency.execute(command);
     }
+    if command[0].eq_ignore_ascii_case(b"SLOWLOG") {
+        return store.slowlog.execute(command);
+    }
     if let Some(response) = stream_groups::execute(command, store) {
         return response;
     }
@@ -1845,6 +1850,8 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
     let name = &command[0];
     let valid = if let Some(valid) = latency::Monitor::valid_arity(command) {
         valid
+    } else if let Some(valid) = slowlog::SlowLog::valid_arity(command) {
+        valid
     } else if let Some(valid) = connection::valid_arity(command) {
         valid
     } else if let Some(valid) = command_table::valid_arity(command) {
@@ -2040,6 +2047,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         } else {
             store.latency.start(&command)
         };
+        let slowlog_started = if queued_only {
+            None
+        } else {
+            store.slowlog.start(&command)
+        };
         let mut replied_early = false;
         let mut transaction_reply = false;
         let mut release_subscriptions = false;
@@ -2222,7 +2234,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                         transaction_error = true;
                         error
                     } else {
-                        queued.push(command);
+                        // The slowlog record after dispatch still borrows the
+                        // command, and queued commands are not slowlogged.
+                        queued.push(command.clone());
                         client.set_queued(Some(queued.len()));
                         b"+QUEUED\r\n".to_vec()
                     }
@@ -2287,6 +2301,14 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             client.set_queued(transaction.as_ref().map(Vec::len));
         }
         store.latency.record(latency_started);
+        if store.slowlog.over_threshold(slowlog_started) {
+            store.slowlog.record(
+                slowlog_started,
+                &command,
+                session.peer().to_string().as_bytes(),
+                client.name().as_bytes(),
+            );
+        }
         if !replied_early
             && !response.is_empty()
             && (transaction_reply || session.reply_for(is_reply_action, reply_enabled))
@@ -2467,6 +2489,7 @@ fn main() -> io::Result<()> {
         eviction: eviction::Eviction::new(maxmemory, maxmemory_policy),
         expiry: expiry::Expiry::default(),
         latency: latency::Monitor::default(),
+        slowlog: slowlog::SlowLog::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
         client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),

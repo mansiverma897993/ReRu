@@ -17,6 +17,12 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `SLOWLOG GET`, `SLOWLOG LEN`, and `SLOWLOG RESET` with
+  `slowlog-log-slower-than` and `slowlog-max-len` in `CONFIG GET`/`CONFIG SET`.
+  Entries include client address and name and are truncated like Redis.
+  Blocking commands are not recorded, so wait time is not reported as command
+  duration.
+
 - Added `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]` to release a client blocked
   in a list, sorted-set, or stream command and report whether it was blocked.
 
