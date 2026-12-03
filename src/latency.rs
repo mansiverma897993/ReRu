@@ -189,7 +189,7 @@ impl Monitor {
     }
 }
 
-fn is_blocking(command: &[Vec<u8>]) -> bool {
+pub(crate) fn is_blocking(command: &[Vec<u8>]) -> bool {
     let name = command[0].as_slice();
     if [
         b"BLPOP".as_slice(),
