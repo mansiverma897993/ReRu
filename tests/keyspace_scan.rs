@@ -129,6 +129,30 @@ fn independent_scans_cover_stable_binary_keys_during_deletes_and_growth() {
 }
 
 #[test]
+fn scan_cursors_survive_a_rolled_back_write() {
+    let server = Server::start_with(&["--maxmemory", "512", "--maxmemory-policy", "noeviction"]);
+    let mut writer = Client::new(&server);
+    let mut reader = Client::new(&server);
+    let keys = [b"keep:a\0".as_slice(), b"keep:b\xff", b"keep:c", b"keep:d"];
+    for key in keys {
+        assert_eq!(writer.call(&[b"SET", key, b"v"]), ok());
+    }
+    let (cursor, first) = scan_page(reader.call(&[b"SCAN", b"0", b"COUNT", b"1"]));
+    assert_ne!(cursor, b"0");
+    let oversized = [b'x'; 1024];
+    assert_eq!(
+        writer.call(&[b"MSET", keys[0], b"changed", b"rejected", &oversized]),
+        Reply::Error(b"OOM command not allowed when used memory > 'maxmemory'.".to_vec())
+    );
+    assert_eq!(writer.call(&[b"GET", keys[0]]), bulk(b"v"));
+    assert_eq!(writer.call(&[b"GET", b"rejected"]), Reply::Bulk(None));
+
+    let mut seen = first.into_iter().collect();
+    finish_scan(&mut reader, cursor, &mut seen, b"1", keys.len());
+    assert_eq!(seen, keys.into_iter().map(<[u8]>::to_vec).collect());
+}
+
+#[test]
 fn scan_progresses_through_empty_pages_and_caps_large_count_hints() {
     let server = Server::start();
     let mut client = Client::new(&server);
