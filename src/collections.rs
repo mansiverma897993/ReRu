@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{mark_modified, protocol, pubsub::glob_matches, remove_expired, Entry, Store, Value};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::BuildHasher;
 
 mod hash_expiry;
@@ -489,7 +489,7 @@ fn execute_hash(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             } else {
                 0.0
             };
-            let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+            let entry = entries.get_or_insert_with(key.clone(), || Entry {
                 value: Value::Hash(HashValue::default()),
                 expires_at: None,
             });
@@ -545,7 +545,7 @@ fn random_members(set: &HashSet<Vec<u8>>, count: usize) -> Vec<Vec<u8>> {
 fn union_or_diff_count(
     kind: Command,
     command: &[Vec<u8>],
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut crate::Dataset,
 ) -> Result<usize, Vec<u8>> {
     let Some(numkeys) = signed_integer(&command[1]).filter(|count| *count > 0) else {
         return Err(protocol::error("numkeys should be greater than 0"));
@@ -755,7 +755,7 @@ fn execute_set(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         if source_set.is_empty() {
             entries.remove(source);
         }
-        let entry = entries.entry(destination.clone()).or_insert_with(|| Entry {
+        let entry = entries.get_or_insert_with(destination.clone(), || Entry {
             value: Value::Set(HashSet::new()),
             expires_at: None,
         });
@@ -816,7 +816,7 @@ fn execute_set(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             response
         }
         Sadd => {
-            let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+            let entry = entries.get_or_insert_with(key.clone(), || Entry {
                 value: Value::Set(HashSet::new()),
                 expires_at: None,
             });

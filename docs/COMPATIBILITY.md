@@ -271,11 +271,14 @@ through ReRu snapshots/AOF.
 `UNLINK` removes keys immediately but frees memory synchronously, unlike
 Redis's background reclamation. `DBSIZE` counts unexpired keys; the separate
 expiry worker reclaims idle keys. `TOUCH` updates the in-memory access order and frequency.
-`KEYS` and `SCAN` exclude expired keys. `SCAN` uses a sorted index offset as
-its cursor, applies `MATCH` and `TYPE` after selecting each page, and treats
-`COUNT` as a page-size hint. It rebuilds and sorts the live key list on every
-call, so large keyspaces need a more scalable cursor implementation. Changes
-to the keyspace during a scan can shift the index and repeat or skip keys.
+`KEYS` and `SCAN` exclude expired keys. Keyspace `SCAN` uses an opaque decimal
+cursor over a shared index. `COUNT` limits the number of candidates examined
+per page, capped at 4,096, plus one lookahead. Expiry, `MATCH` and `TYPE` can
+yield an empty page with a nonzero cursor. Continue until the cursor is `0`.
+A full iteration covers every key that stays eligible throughout. Keys inserted,
+deleted, or changed during the iteration may appear, repeat, or be omitted.
+Key order and cursor values can differ from Redis. Restart an iteration at `0`
+after a server restart or when switching servers.
 
 Sorted sets keep a member lookup map and a score-ordered index. Score changes
 update both indexes. Rank lookup is still linear in the number of members;

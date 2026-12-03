@@ -517,7 +517,7 @@ fn execute_inner(kind: Kind, command: &[Vec<u8>], store: &Store) -> Result<Vec<u
         {
             return Ok(integer(0));
         }
-        let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+        let entry = entries.get_or_insert_with(key.clone(), || Entry {
             value: Value::Hash(HashValue::default()),
             expires_at: None,
         });

@@ -2,7 +2,6 @@
 use crate::{persistence, Entry};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor};
-use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"RERUREP2";
 pub const MAX_FRAME: usize = 512 * 1024 * 1024;
@@ -81,44 +80,6 @@ pub fn decode(bytes: &[u8]) -> io::Result<Update<'_>> {
         changed_keys,
         entries,
     })
-}
-
-pub fn apply_delta(
-    current: &mut HashMap<Vec<u8>, Entry>,
-    changed_keys: &HashSet<Vec<u8>>,
-    mut changes: HashMap<Vec<u8>, Entry>,
-    snapshot_path: Option<&Path>,
-) -> io::Result<()> {
-    let mut previous = Vec::new();
-    for key in changed_keys {
-        let old = match changes.remove_entry(key) {
-            Some((key, entry)) => current.insert(key, entry),
-            None => current.remove(key),
-        };
-        if snapshot_path.is_some() {
-            previous.push((key, old));
-        }
-    }
-    if let Some(path) = snapshot_path {
-        // The caller holds the command gate and dataset lock. Restore the old
-        // state before releasing either lock if the new snapshot cannot be saved.
-        if let Err(error) =
-            persistence::encode(current).and_then(|bytes| persistence::save(path, &bytes))
-        {
-            for (key, old) in previous {
-                match old {
-                    Some(entry) => {
-                        current.insert(key.clone(), entry);
-                    }
-                    None => {
-                        current.remove(key);
-                    }
-                }
-            }
-            return Err(error);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
