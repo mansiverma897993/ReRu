@@ -260,7 +260,7 @@ fn bitfield(command: &[Vec<u8>], store: &Store, read_only: bool) -> Vec<u8> {
     }
     if modified {
         let bytes = bytes.into_owned();
-        let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+        let entry = entries.get_or_insert_with(key.clone(), || Entry {
             value: Value::String(Vec::new()),
             expires_at: None,
         });
@@ -496,7 +496,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             let old = data
                 .and_then(|bytes| bytes.get(position / 8))
                 .map_or(0, |byte| (byte >> (7 - position % 8)) & 1);
-            let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+            let entry = entries.get_or_insert_with(key.clone(), || Entry {
                 value: Value::String(Vec::new()),
                 expires_at: None,
             });

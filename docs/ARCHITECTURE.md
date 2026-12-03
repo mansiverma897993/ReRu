@@ -59,6 +59,16 @@ struct Entry {
 Keys are binary-safe `Vec<u8>`. Expiry uses monotonic `Instant`, not wall-clock
 time, so clock changes do not extend or shorten a TTL.
 
+`Dataset` wraps the hash map with an ordered SCAN index. Key membership changes
+update both under the dataset mutex. Each key has a stable nonzero `u64` token
+for its lifetime. A cursor resumes after that token, even if its key was
+deleted. Tokens are spread across the cursor range so new keys do not all extend
+the end of an active scan. Hash map growth or shrinkage leaves tokens intact.
+Each page seeks into the ordered index and examines bounded candidates, with
+no per-connection scan state. The index uses O(number of keys) extra metadata
+and keeps one shared copy of each key name. Snapshot loads build the index, and
+replica replacement preserves tokens for keys present in both datasets.
+
 `SharedStore` also holds the persistence paths, the replica senders, watch
 registrations, eviction state, expiry index, client limits, AOF rewrite state,
 authentication settings, and the pub/sub hub.
@@ -86,6 +96,7 @@ authentication settings, and the pub/sub hub.
 | `geo.rs` | Geohash encoding, distance, radius and box search |
 | `hyperloglog.rs` | HYLL interchange and approximate counting |
 | `keyspace.rs` | `DEL`, `EXISTS`, `SCAN`, `RENAME`, `COPY`, expiry inspection |
+| `dataset.rs` | Dataset membership and ordered SCAN index |
 | `expiry.rs` | Deadline index and the background expiry thread |
 | `eviction.rs` | Logical memory estimate and the ten eviction policies |
 | `clients.rs` | Connection limit permits, counters and blocked-client disconnect probe |

@@ -649,7 +649,7 @@ fn change_integer(kind: Command, command: &[Vec<u8>], store: &Store) -> Vec<u8> 
     let Some(next) = next else {
         return protocol::error("increment or decrement would overflow");
     };
-    let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+    let entry = entries.get_or_insert_with(key.clone(), || Entry {
         value: Value::String(Vec::new()),
         expires_at: None,
     });
@@ -693,7 +693,7 @@ fn change_float(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     } else {
         next.to_string().into_bytes()
     };
-    let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+    let entry = entries.get_or_insert_with(key.clone(), || Entry {
         value: Value::String(Vec::new()),
         expires_at: None,
     });
@@ -779,7 +779,7 @@ fn setrange(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     if end > 64 * 1024 * 1024 {
         return protocol::error("string exceeds ReRu 64 MiB limit");
     }
-    let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+    let entry = entries.get_or_insert_with(key.clone(), || Entry {
         value: Value::String(Vec::new()),
         expires_at: None,
     });

@@ -279,8 +279,10 @@ fn memory(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     format!(":{}\r\n", eviction::entry_bytes(&command[2], entry)).into_bytes()
 }
 
+const MAX_SCAN_WORK: usize = 4096;
+
 fn scan(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
-    let cursor = match protocol::parse_cursor(&command[1]) {
+    let cursor = match protocol::parse_cursor_u64(&command[1]) {
         Some(value) => value,
         None => return protocol::error("invalid cursor"),
     };
@@ -307,25 +309,19 @@ fn scan(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     let now = Instant::now();
     let entries = store.entries.lock().unwrap();
-    let mut keys: Vec<_> = entries
-        .iter()
-        .filter(|(_, entry)| entry.expires_at.is_none_or(|deadline| deadline.at > now))
-        .map(|(key, _)| key.clone())
-        .collect();
-    keys.sort();
-    let start = cursor.min(keys.len());
-    let end = start.saturating_add(count).min(keys.len());
-    let page: Vec<_> = keys[start..end]
-        .iter()
-        .filter(|key| {
-            pattern.is_none_or(|pattern| glob_matches(pattern, key))
-                && value_type.is_none_or(|value_type| {
-                    kind(&entries.get(*key).unwrap().value).eq_ignore_ascii_case(value_type)
-                })
-        })
-        .cloned()
-        .collect();
-    let next = if end == keys.len() { 0 } else { end };
+    let mut candidates = entries.scan_after(cursor);
+    let mut last = cursor;
+    let mut page = Vec::new();
+    for (token, key, entry) in candidates.by_ref().take(count.min(MAX_SCAN_WORK)) {
+        last = token;
+        if entry.expires_at.is_none_or(|deadline| deadline.at > now)
+            && pattern.is_none_or(|pattern| glob_matches(pattern, key))
+            && value_type.is_none_or(|name| kind(&entry.value).eq_ignore_ascii_case(name))
+        {
+            page.push(key.to_vec());
+        }
+    }
+    let next = if candidates.next().is_some() { last } else { 0 };
     let mut reply = b"*2\r\n".to_vec();
     reply.extend(protocol::bulk(next.to_string().as_bytes()));
     reply.extend(protocol::array(&page));

@@ -429,7 +429,7 @@ fn add(command: &[Vec<u8>], store: &Store, increment_only: bool) -> Vec<u8> {
         if modified {
             changed += 1;
         }
-        let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+        let entry = entries.get_or_insert_with(key.clone(), || Entry {
             value: Value::SortedSet(SortedSet::default()),
             expires_at: None,
         });

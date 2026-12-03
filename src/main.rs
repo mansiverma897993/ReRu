@@ -10,6 +10,7 @@ mod cluster;
 mod collections;
 mod command_table;
 mod connection;
+mod dataset;
 mod eviction;
 mod expiry;
 mod geo;
@@ -27,6 +28,7 @@ mod stream_groups;
 mod streams;
 mod vector_sets;
 
+use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -70,7 +72,7 @@ struct Entry {
 }
 
 struct SharedStore {
-    entries: Mutex<HashMap<Vec<u8>, Entry>>,
+    entries: Mutex<Dataset>,
     changed: Condvar,
     command_gate: Mutex<()>,
     snapshot_path: Option<PathBuf>,
@@ -208,10 +210,10 @@ fn client_killed(probe: Option<&clients::DisconnectProbe>) -> bool {
 // or queued waiter survives the connection.
 fn wait_for_change<'a>(
     store: &Store,
-    entries: MutexGuard<'a, HashMap<Vec<u8>, Entry>>,
+    entries: MutexGuard<'a, Dataset>,
     deadline: Option<Instant>,
     probe: Option<&clients::DisconnectProbe>,
-) -> Option<MutexGuard<'a, HashMap<Vec<u8>, Entry>>> {
+) -> Option<MutexGuard<'a, Dataset>> {
     if connection_closed(probe) {
         return None;
     }
@@ -538,7 +540,7 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
                         if let Some(path) = &store.snapshot_path {
                             persistence::save(path, snapshot)?;
                         }
-                        *store.entries.lock().unwrap() = entries;
+                        store.entries.lock().unwrap().replace(entries);
                         for item in store.watched_keys.lock().unwrap().values_mut() {
                             item.revision = item.revision.wrapping_add(1);
                         }
@@ -548,8 +550,7 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
                         changed_keys,
                         entries,
                     } if synced => {
-                        replication::apply_delta(
-                            &mut store.entries.lock().unwrap(),
+                        store.entries.lock().unwrap().apply_delta(
                             &changed_keys,
                             entries,
                             store.snapshot_path.as_deref(),
@@ -575,7 +576,7 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
     }
 }
 
-fn remove_expired(store: &mut HashMap<Vec<u8>, Entry>, key: &[u8]) {
+fn remove_expired(store: &mut Dataset, key: &[u8]) {
     if store.get(key).is_some_and(|entry| {
         entry
             .expires_at
@@ -619,7 +620,7 @@ fn list_range(items: &VecDeque<Vec<u8>>, start: i64, stop: i64) -> Vec<u8> {
 }
 
 fn try_blocking_pop(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     keys: &[Vec<u8>],
     store: &Store,
     from_right: bool,
@@ -745,7 +746,7 @@ fn parse_multi_pop(command: &[Vec<u8>], blocking: bool) -> Result<MultiPopOption
 }
 
 fn try_multi_pop(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     options: &MultiPopOptions<'_>,
     store: &Store,
     recheck: bool,
@@ -873,7 +874,7 @@ fn parse_zpop(command: &[Vec<u8>]) -> Result<ZPopOptions<'_>, Vec<u8>> {
 }
 
 fn try_zpop(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     options: &ZPopOptions<'_>,
     store: &Store,
     recheck: bool,
@@ -1116,7 +1117,7 @@ fn parse_xread(command: &[Vec<u8>]) -> Result<XReadOptions<'_>, Vec<u8>> {
 }
 
 fn try_xread(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     keys: &[Vec<u8>],
     ids: &[streams::StreamId],
     count: usize,
@@ -1161,7 +1162,7 @@ fn try_xread(
 }
 
 fn xread_ids(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     keys: &[Vec<u8>],
     raw_ids: &[Vec<u8>],
 ) -> Result<Vec<streams::StreamId>, Vec<u8>> {
@@ -2435,7 +2436,7 @@ fn main() -> io::Result<()> {
         HashMap::new()
     };
     let store: Store = Arc::new(SharedStore {
-        entries: Mutex::new(entries),
+        entries: Mutex::new(entries.into()),
         changed: Condvar::new(),
         command_gate: Mutex::new(()),
         snapshot_path,

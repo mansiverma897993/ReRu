@@ -42,6 +42,10 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- Keyspace `SCAN` no longer sorts the whole keyspace per page or skips stable
+  keys when another client deletes or inserts unrelated keys. Treat cursors as
+  opaque and continue through empty pages until the response cursor is `0`.
+
 - `COMMAND INFO MIGRATE` reports Redis's legacy key position.
 - `MULTI` now uses `COMMAND` arity metadata for ordinary commands: variadic
   commands queue at their minimum arity and report invalid argument shapes in

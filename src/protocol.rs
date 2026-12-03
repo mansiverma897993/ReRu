@@ -154,6 +154,10 @@ pub fn parse_int(bytes: &[u8]) -> Option<i64> {
 /// Scan cursors use Redis's lenient `strtoull` form, which accepts `+0`, `00`,
 /// and `-0` (parsed as zero) but rejects other negatives.
 pub fn parse_cursor(bytes: &[u8]) -> Option<usize> {
+    usize::try_from(parse_cursor_u64(bytes)?).ok()
+}
+
+pub fn parse_cursor_u64(bytes: &[u8]) -> Option<u64> {
     if bytes == b"-0" {
         return Some(0);
     }

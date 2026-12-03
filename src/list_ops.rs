@@ -202,7 +202,7 @@ fn move_item(command: &[Vec<u8>], store: &Store, legacy: bool) -> Vec<u8> {
     {
         entries.remove(source);
     }
-    let destination_entry = entries.entry(destination.clone()).or_insert_with(|| Entry {
+    let destination_entry = entries.get_or_insert_with(destination.clone(), || Entry {
         value: Value::List(VecDeque::new()),
         expires_at: None,
     });
