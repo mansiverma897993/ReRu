@@ -2,11 +2,18 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
+
+/// How `CLIENT UNBLOCK` must release a waiting client.
+#[derive(Clone, Copy)]
+pub enum UnblockMode {
+    Timeout = 1,
+    Error = 2,
+}
 
 // Winsock shutdown can leave a read pending on another thread. Bound the
 // wait there so the connection handler can see the kill flag and clean up.
@@ -26,6 +33,8 @@ struct LiveClient {
     created: Instant,
     socket: TcpStream,
     killed: AtomicBool,
+    blocked: AtomicBool,
+    unblock: AtomicU8,
     activity: Mutex<Activity>,
 }
 
@@ -71,6 +80,8 @@ impl Registry {
             created: now,
             socket: socket.try_clone()?,
             killed: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
+            unblock: AtomicU8::new(0),
             activity: Mutex::new(Activity {
                 name: String::new(),
                 last_command: "NULL",
@@ -150,11 +161,33 @@ impl Registry {
         }
         killed
     }
+
+    /// Marks a waiting client for release. Returns false unless the client is
+    /// currently blocked, so the caller can report an accurate count.
+    pub fn unblock(&self, id: u64, mode: UnblockMode) -> bool {
+        let clients = self.0.lock().unwrap();
+        let Some(client) = clients.get(&id) else {
+            return false;
+        };
+        if client.killed.load(Ordering::Relaxed) || !client.blocked.load(Ordering::Acquire) {
+            return false;
+        }
+        client.unblock.store(mode as u8, Ordering::Release);
+        true
+    }
 }
 
 impl Registration<'_> {
     pub fn killed(&self) -> bool {
         self.client.killed.load(Ordering::Relaxed)
+    }
+
+    /// Marks this connection blocked until the returned guard is dropped.
+    /// Any earlier unblock request is cleared first.
+    pub fn begin_block(&self) -> Blocking<'_> {
+        self.client.unblock.store(0, Ordering::Relaxed);
+        self.client.blocked.store(true, Ordering::Release);
+        Blocking(&self.client)
     }
 
     pub fn record_command(&self, name: &'static str) {
@@ -224,6 +257,15 @@ impl Read for SocketReader<'_> {
     }
 }
 
+/// Marks the connection as blocked for as long as it is held.
+pub struct Blocking<'a>(&'a LiveClient);
+
+impl Drop for Blocking<'_> {
+    fn drop(&mut self) {
+        self.0.blocked.store(false, Ordering::Release);
+    }
+}
+
 /// A short read timeout lets a blocked command observe FIN/RST without a
 /// second thread or consuming bytes from the client's command stream.
 pub struct DisconnectProbe<'a>(&'a LiveClient);
@@ -231,6 +273,14 @@ pub struct DisconnectProbe<'a>(&'a LiveClient);
 impl DisconnectProbe<'_> {
     pub fn killed(&self) -> bool {
         self.0.killed.load(Ordering::Relaxed)
+    }
+
+    pub fn unblocked(&self) -> bool {
+        self.0.unblock.load(Ordering::Acquire) != 0
+    }
+
+    pub fn unblocked_with_error(&self) -> bool {
+        self.0.unblock.load(Ordering::Acquire) == UnblockMode::Error as u8
     }
 
     pub fn disconnected(&self) -> bool {

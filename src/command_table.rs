@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "client|reply",
     "client|setinfo",
     "client|setname",
+    "client|unblock",
     "cluster|keyslot",
     "cluster|setslot",
     "cluster|shards",
@@ -297,6 +298,7 @@ fn metadata(name: &str) -> Metadata {
         "zincrby" => 4,
         "client" | "config" | "acl" | "xgroup" | "xinfo" | "cluster" | "latency"
         | "latency|reset" | "object" | "memory" | "slowlog" => -2,
+        "client|unblock" => -3,
         "slowlog|get" | "slowlog|len" | "slowlog|reset" => 2,
         "config|get" | "memory|usage" => -3,
         "config|set" => -4,
@@ -352,16 +354,15 @@ fn metadata(name: &str) -> Metadata {
         | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
         | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|getname"
         | "client|id" | "client|info" | "client|kill" | "client|list" | "client|reply"
-        | "client|setinfo" | "client|setname" | "config" | "config|get" | "config|resetstat"
-        | "config|set" | "discard" | "dbsize" | "echo" | "exec" | "flushall" | "flushdb"
-        | "hello" | "info" | "keys" | "lastsave" | "multi" | "object" | "ping" | "pubsub"
-        | "punsubscribe" | "psubscribe" | "publish" | "quit" | "randomkey" | "reset" | "save"
-        | "scan" | "select" | "subscribe" | "time" | "unwatch" | "unsubscribe" | "xread"
-        | "xreadgroup" | "latency" | "latency|history" | "latency|latest" | "latency|reset"
-        | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop" | "bzmpop" | "sintercard"
-        | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff" | "zinter" | "zunion" | "memory" => {
-            (0, 0, 0)
-        }
+        | "client|setinfo" | "client|setname" | "client|unblock" | "config" | "config|get"
+        | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo" | "exec"
+        | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi" | "object"
+        | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit" | "randomkey"
+        | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
+        | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
+        | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
+        | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"
+        | "zdiff" | "zinter" | "zunion" | "memory" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),

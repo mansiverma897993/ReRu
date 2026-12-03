@@ -602,7 +602,7 @@ pub fn blocking_read(
         let entries = store.entries.lock().unwrap();
         drop(gate);
         let Some(entries) = crate::wait_for_change(store, entries, deadline, Some(probe)) else {
-            return Ok(response);
+            return Ok(crate::blocking_timeout_reply(Some(probe)));
         };
         drop(entries);
     }
