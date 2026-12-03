@@ -94,6 +94,10 @@ impl Session {
         self.id
     }
 
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
     pub fn reset(&mut self, client: &Registration<'_>) {
         // The socket ID and library identity survive RESET, as in Redis.
         client.set_name(b"");

@@ -17,6 +17,12 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `SLOWLOG GET`, `SLOWLOG LEN`, and `SLOWLOG RESET` with
+  `slowlog-log-slower-than` and `slowlog-max-len` in `CONFIG GET`/`CONFIG SET`.
+  Entries include client address and name and are truncated like Redis.
+  Blocking commands are not recorded, so wait time is not reported as command
+  duration.
+
 - Added `CLIENT LIST` with live connection fields, client ID filters, and type
   filters for regular clients, subscribers, and connected ReRu replicas.
 

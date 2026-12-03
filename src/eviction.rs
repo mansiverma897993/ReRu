@@ -221,6 +221,14 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 b"latency-monitor-threshold".as_slice(),
                 store.latency.threshold_ms().to_string(),
             ),
+            (
+                b"slowlog-max-len".as_slice(),
+                store.slowlog.max_len().to_string(),
+            ),
+            (
+                b"slowlog-log-slower-than".as_slice(),
+                store.slowlog.threshold_us().to_string(),
+            ),
         ] {
             if command[2..]
                 .iter()
@@ -257,6 +265,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let mut updated = settings;
     let mut maxclients = store.clients.maximum();
     let mut latency_threshold_ms = store.latency.threshold_ms();
+    let mut slowlog_threshold_us = store.slowlog.threshold_us();
+    let mut slowlog_max_len = store.slowlog.max_len();
     for pair in command[2..].as_chunks::<2>().0 {
         let value = match std::str::from_utf8(&pair[1]) {
             Ok(value) => value,
@@ -282,6 +292,16 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 Ok(value) => value,
                 Err(_) => return protocol::error("Invalid latency-monitor-threshold value"),
             };
+        } else if pair[0].eq_ignore_ascii_case(b"slowlog-log-slower-than") {
+            slowlog_threshold_us = match value.parse::<i64>() {
+                Ok(value) => value,
+                Err(_) => return protocol::error("Invalid slowlog-log-slower-than value"),
+            };
+        } else if pair[0].eq_ignore_ascii_case(b"slowlog-max-len") {
+            slowlog_max_len = match value.parse::<usize>() {
+                Ok(value) => value,
+                Err(_) => return protocol::error("Invalid slowlog-max-len value"),
+            };
         } else {
             return protocol::error("Unsupported CONFIG parameter");
         }
@@ -289,6 +309,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     store.eviction.update(updated, store);
     store.clients.set_maximum(maxclients);
     store.latency.set_threshold_ms(latency_threshold_ms);
+    store.slowlog.set_threshold_us(slowlog_threshold_us);
+    store.slowlog.set_max_len(slowlog_max_len);
     b"+OK\r\n".to_vec()
 }
 
