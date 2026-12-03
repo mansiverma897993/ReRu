@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Per-socket RESP2 negotiation and client metadata. No dataset mutations.
-use crate::{clients::Registration, protocol, Store};
+use crate::{
+    clients::{Registration, UnblockMode},
+    protocol, Store,
+};
 use std::fmt::Write;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -36,6 +39,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
             Some(b"SETNAME") => command.len() == 3,
             Some(b"SETINFO") => command.len() == 4,
             Some(b"REPLY") => command.len() == 3,
+            Some(b"UNBLOCK") => matches!(command.len(), 3 | 4),
             Some(b"KILL") => command.len() >= 3,
             Some(b"LIST") => true,
             _ => false,
@@ -55,6 +59,8 @@ pub fn client_subcommand_name(command: &[Vec<u8>]) -> Option<&'static str> {
         Some("client|list")
     } else if subcommand.eq_ignore_ascii_case(b"REPLY") {
         Some("client|reply")
+    } else if subcommand.eq_ignore_ascii_case(b"UNBLOCK") {
+        Some("client|unblock")
     } else {
         None
     }
@@ -65,6 +71,23 @@ fn valid_text(value: &[u8]) -> bool {
 }
 fn invalid_name() -> Vec<u8> {
     protocol::error("Client names cannot contain spaces, newlines or special characters.")
+}
+
+fn unblock(args: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    let Some(id) = protocol::parse_int(&args[0]) else {
+        return protocol::error("value is not an integer or out of range");
+    };
+    let mode = match args.get(1) {
+        None => UnblockMode::Timeout,
+        Some(option) if option.eq_ignore_ascii_case(b"TIMEOUT") => UnblockMode::Timeout,
+        Some(option) if option.eq_ignore_ascii_case(b"ERROR") => UnblockMode::Error,
+        Some(_) => return protocol::error("CLIENT UNBLOCK reason should be TIMEOUT or ERROR"),
+    };
+    let unblocked = id > 0 && store.client_registry.unblock(id as u64, mode);
+    if unblocked {
+        store.changed.notify_all();
+    }
+    format!(":{}\r\n", u8::from(unblocked)).into_bytes()
 }
 
 impl Session {
@@ -194,6 +217,7 @@ impl Session {
                     }
                     _ => protocol::error("syntax error"),
                 },
+                b"UNBLOCK" => unblock(&c[2..], store),
                 b"KILL" => self.kill(&c[2..], store),
                 b"LIST" => list_clients(&c[2..], store),
                 b"INFO" => protocol::bulk(format!(

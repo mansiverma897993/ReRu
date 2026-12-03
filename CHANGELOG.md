@@ -17,6 +17,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]` to release a client blocked
+  in a list, sorted-set, or stream command and report whether it was blocked.
+
 - Added `CLIENT LIST` with live connection fields, client ID filters, and type
   filters for regular clients, subscribers, and connected ReRu replicas.
 

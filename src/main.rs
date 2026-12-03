@@ -205,6 +205,16 @@ fn client_killed(probe: Option<&clients::DisconnectProbe>) -> bool {
     probe.is_some_and(clients::DisconnectProbe::killed)
 }
 
+/// The reply a waiting command produces when it stops without data: its
+/// normal timeout reply, or the Redis error requested by CLIENT UNBLOCK ERROR.
+pub(crate) fn blocking_timeout_reply(probe: Option<&clients::DisconnectProbe>) -> Vec<u8> {
+    if probe.is_some_and(clients::DisconnectProbe::unblocked_with_error) {
+        b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n".to_vec()
+    } else {
+        b"*-1\r\n".to_vec()
+    }
+}
+
 // Keep the dataset lock in the Condvar wait, but wake often enough to detect
 // a disconnected blocking client even when no key changes. No monitor thread
 // or queued waiter survives the connection.
@@ -234,6 +244,11 @@ fn wait_for_change<'a>(
         Some(duration) => store.changed.wait_timeout(entries, duration).unwrap().0,
         None => store.changed.wait(entries).unwrap(),
     };
+    // CLIENT UNBLOCK sets the mode and notifies; a notification that arrives
+    // before the wait is still observed by the bounded probe timeout.
+    if probe.is_some_and(clients::DisconnectProbe::unblocked) {
+        return None;
+    }
     (!connection_closed(probe)).then_some(entries)
 }
 
@@ -983,7 +998,7 @@ fn zpop_command(
         drop(gate);
         entries = match wait_for_change(store, entries, options.deadline, probe) {
             Some(entries) => entries,
-            None => return b"*-1\r\n".to_vec(),
+            None => return blocking_timeout_reply(probe),
         };
         drop(entries);
         recheck = true;
@@ -1057,7 +1072,7 @@ fn blocking_move(
         drop(gate);
         entries = match wait_for_change(store, entries, deadline, probe) {
             Some(entries) => entries,
-            None => return b"*-1\r\n".to_vec(),
+            None => return blocking_timeout_reply(probe),
         };
         recheck = true;
         drop(entries);
@@ -1527,7 +1542,7 @@ fn execute_command(
                         drop(gate);
                         entries = match wait_for_change(store, entries, deadline, probe) {
                             Some(entries) => entries,
-                            None => break b"*-1\r\n".to_vec(),
+                            None => break blocking_timeout_reply(probe),
                         };
                         recheck = true;
                         drop(entries);
@@ -1566,7 +1581,7 @@ fn execute_command(
                     drop(gate);
                     entries = match wait_for_change(store, entries, options.deadline, probe) {
                         Some(entries) => entries,
-                        None => break b"*-1\r\n".to_vec(),
+                        None => break blocking_timeout_reply(probe),
                     };
                     recheck = true;
                     drop(entries);
@@ -1781,14 +1796,14 @@ fn execute_command(
                                 Some(duration) if duration.is_zero() => {
                                     entries = match wait_for_change(store, entries, None, probe) {
                                         Some(entries) => entries,
-                                        None => break b"*-1\r\n".to_vec(),
+                                        None => break blocking_timeout_reply(probe),
                                     }
                                 }
                                 Some(_) => {
                                     entries = match wait_for_change(store, entries, deadline, probe)
                                     {
                                         Some(entries) => entries,
-                                        None => break b"*-1\r\n".to_vec(),
+                                        None => break blocking_timeout_reply(probe),
                                     };
                                 }
                             }
@@ -2219,6 +2234,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             }
         } else if command[0].eq_ignore_ascii_case(b"XREADGROUP") {
             let probe = client.disconnect_probe()?;
+            let _blocking = client.begin_block();
             stream_groups::blocking_read(&command, &store, &probe)?
         } else if command[0].eq_ignore_ascii_case(b"BLPOP")
             || command[0].eq_ignore_ascii_case(b"BRPOP")
@@ -2231,6 +2247,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             || command[0].eq_ignore_ascii_case(b"XREAD")
         {
             let probe = client.disconnect_probe()?;
+            let _blocking = client.begin_block();
             let mut response = execute_command(&command, &store, true, Some(&probe));
             record_write(&store, &command, &response);
             if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
