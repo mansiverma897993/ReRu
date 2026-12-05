@@ -845,3 +845,189 @@ fn copy_rejects_identical_source_and_destination() {
     ));
     assert!(matches!(client.call(&[b"PTTL", b"destination"]), Reply::Integer(ttl) if ttl > 0));
 }
+
+fn info_keyspace(client: &mut Client) -> String {
+    let Reply::Bulk(Some(bytes)) = client.call(&[b"INFO", b"keyspace"]) else {
+        panic!("INFO keyspace should return a bulk string");
+    };
+    String::from_utf8(bytes).unwrap()
+}
+
+fn parse_db0_row(info: &str) -> (usize, usize, u64, usize) {
+    let row = info
+        .lines()
+        .find_map(|line| line.strip_prefix("db0:"))
+        .unwrap_or_else(|| panic!("expected db0 row in: {info:?}"));
+    let mut parts = row.split(',');
+    let keys = parts
+        .next()
+        .and_then(|part| part.strip_prefix("keys="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing keys in {row:?}"));
+    let expires = parts
+        .next()
+        .and_then(|part| part.strip_prefix("expires="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing expires in {row:?}"));
+    let avg_ttl = parts
+        .next()
+        .and_then(|part| part.strip_prefix("avg_ttl="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing avg_ttl in {row:?}"));
+    let subexpiry = parts
+        .next()
+        .and_then(|part| part.strip_prefix("subexpiry="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing subexpiry in {row:?}"));
+    assert!(parts.next().is_none(), "unexpected extra fields in {row:?}");
+    (keys, expires, avg_ttl, subexpiry)
+}
+
+#[test]
+fn info_keyspace_tracks_keys_ttls_hash_subexpiry_and_empty_state() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+
+    // Empty database omits the db0 row.
+    assert_eq!(info_keyspace(&mut client), "# Keyspace\r\n");
+    let Reply::Bulk(Some(full)) = client.call(&[b"INFO"]) else {
+        panic!("INFO should return a bulk string");
+    };
+    let full = String::from_utf8(full).unwrap();
+    assert!(full.contains("\r\n\r\n# Keyspace\r\n"));
+    assert!(!full.contains("db0:"));
+
+    // Persistent keys across types.
+    assert_eq!(client.call(&[b"SET", b"persist1", b"a"]), ok());
+    assert_eq!(client.call(&[b"SADD", b"set1", b"x"]), integer(1));
+    assert_eq!(
+        client.call(&[b"HSET", b"hash_plain", b"f1", b"v1"]),
+        integer(1)
+    );
+    assert_eq!(
+        info_keyspace(&mut client),
+        "# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0,subexpiry=0\r\n"
+    );
+
+    // Key-level TTLs contribute to expires and avg_ttl (in ms).
+    assert_eq!(
+        client.call(&[b"SET", b"ttl_a", b"v1", b"PX", b"20000"]),
+        ok()
+    );
+    assert_eq!(
+        client.call(&[b"SET", b"ttl_b", b"v2", b"PX", b"40000"]),
+        ok()
+    );
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (5, 2, 0));
+    assert!(
+        (25_000..=30_000).contains(&avg_ttl),
+        "expected avg_ttl near 30000 ms, got {avg_ttl}"
+    );
+
+    // Multiple expiring fields on one hash count once in subexpiry.
+    assert_eq!(
+        client.call(&[
+            b"HSET",
+            b"hash_exp",
+            b"f1",
+            b"v1",
+            b"f2",
+            b"v2",
+            b"f3",
+            b"v3",
+        ]),
+        integer(3)
+    );
+    assert_eq!(
+        client.call(&[
+            b"HPEXPIRE",
+            b"hash_exp",
+            b"30000",
+            b"FIELDS",
+            b"2",
+            b"f1",
+            b"f2",
+        ]),
+        client::array(vec![integer(1), integer(1)])
+    );
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (6, 2, 1));
+    assert!((25_000..=30_000).contains(&avg_ttl));
+
+    // A hash key with both a key TTL and a field TTL counts in both expires and subexpiry.
+    assert_eq!(
+        client.call(&[b"HPEXPIRE", b"hash_plain", b"30000", b"FIELDS", b"1", b"f1"]),
+        client::array(vec![integer(1)])
+    );
+    assert_eq!(
+        client.call(&[b"PEXPIRE", b"hash_plain", b"50000"]),
+        integer(1)
+    );
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (6, 3, 2));
+    assert!(
+        (31_000..=37_000).contains(&avg_ttl),
+        "expected avg_ttl near 36666 ms, got {avg_ttl}"
+    );
+
+    // Expired keys and hashes whose fields all expired are excluded.
+    // A hash with a live field and an expired field stays in keys but leaves subexpiry.
+    assert_eq!(
+        client.call(&[b"SET", b"short_key", b"v", b"PX", b"30"]),
+        ok()
+    );
+    assert_eq!(
+        client.call(&[b"HSET", b"short_hash", b"f1", b"v1"]),
+        integer(1)
+    );
+    assert_eq!(
+        client.call(&[b"HPEXPIRE", b"short_hash", b"30", b"FIELDS", b"1", b"f1"]),
+        client::array(vec![integer(1)])
+    );
+    assert_eq!(
+        client.call(&[b"HSET", b"mixed_hash", b"keep", b"v1", b"temp", b"v2"]),
+        integer(2)
+    );
+    assert_eq!(
+        client.call(&[b"HPEXPIRE", b"mixed_hash", b"30", b"FIELDS", b"1", b"temp"]),
+        client::array(vec![integer(1)])
+    );
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let Reply::Bulk(Some(upper)) = client.call(&[b"INFO", b"KEYSPACE"]) else {
+        panic!("INFO KEYSPACE should return a bulk string");
+    };
+    let (keys, expires, _, subexpiry) = parse_db0_row(&String::from_utf8(upper).unwrap());
+    assert_eq!((keys, expires, subexpiry), (7, 3, 2));
+
+    // Deleting one key updates counts, and deleting the rest returns to empty.
+    assert_eq!(client.call(&[b"DEL", b"ttl_a"]), integer(1));
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (6, 2, 2));
+    assert!(
+        (40_000..=45_500).contains(&avg_ttl),
+        "expected avg_ttl near 45000 ms, got {avg_ttl}"
+    );
+
+    assert_eq!(
+        client.call(&[
+            b"DEL",
+            b"persist1",
+            b"set1",
+            b"hash_plain",
+            b"ttl_b",
+            b"hash_exp",
+            b"mixed_hash",
+        ]),
+        integer(6)
+    );
+    assert_eq!(info_keyspace(&mut client), "# Keyspace\r\n");
+
+    let Reply::Bulk(Some(combo)) = client.call(&[b"INFO", b"memory", b"keyspace"]) else {
+        panic!("INFO memory keyspace should return a bulk string");
+    };
+    let combo = String::from_utf8(combo).unwrap();
+    assert!(combo.contains("# Memory\r\n"));
+    assert!(combo.ends_with("\r\n\r\n# Keyspace\r\n"));
+}

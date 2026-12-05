@@ -57,6 +57,16 @@ pub(crate) struct Deadline {
     pub(crate) unix_ms: i64,
 }
 
+impl Deadline {
+    pub(crate) fn is_live_at(self, now: Instant) -> bool {
+        self.at > now
+    }
+
+    pub(crate) fn remaining_ms_at(self, now: Instant) -> u128 {
+        self.at.saturating_duration_since(now).as_millis()
+    }
+}
+
 /// Current wall-clock milliseconds since the Unix epoch.
 pub(crate) fn unix_millis() -> i64 {
     SystemTime::now()
@@ -70,6 +80,14 @@ pub(crate) fn unix_millis() -> i64 {
 struct Entry {
     value: Value,
     expires_at: Option<Deadline>,
+}
+
+impl Entry {
+    fn is_live_at(&self, now: Instant) -> bool {
+        self.expires_at
+            .is_none_or(|deadline| deadline.is_live_at(now))
+            && !matches!(&self.value, Value::Hash(hash) if !hash.has_live_fields(now))
+    }
 }
 
 struct SharedStore {

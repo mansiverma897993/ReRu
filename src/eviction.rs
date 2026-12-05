@@ -146,7 +146,7 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             .any(|section| section.eq_ignore_ascii_case(name))
     };
     let mut report = String::new();
-    // Redis emits clients, memory, persistence, then stats.
+    // Redis emits clients, memory, persistence, stats, then keyspace.
     if wanted(b"clients") {
         report.push_str(&store.clients.info());
     }
@@ -181,7 +181,65 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         ));
         report.push_str(&store.clients.stats());
     }
+    if wanted(b"keyspace") {
+        let now = Instant::now();
+        let summary = {
+            let entries = store.entries.lock().unwrap();
+            keyspace_summary(&entries, now)
+        };
+        if !report.is_empty() && !report.ends_with("\r\n\r\n") {
+            report.push_str("\r\n");
+        }
+        report.push_str("# Keyspace\r\n");
+        if summary.keys > 0 {
+            report.push_str(&format!(
+                "db0:keys={},expires={},avg_ttl={},subexpiry={}\r\n",
+                summary.keys, summary.expires, summary.avg_ttl, summary.subexpiry
+            ));
+        }
+    }
     protocol::bulk(report.as_bytes())
+}
+
+struct KeyspaceSummary {
+    keys: usize,
+    expires: usize,
+    avg_ttl: u64,
+    subexpiry: usize,
+}
+
+fn keyspace_summary(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> KeyspaceSummary {
+    let mut keys = 0usize;
+    let mut expires = 0usize;
+    let mut ttl_sum_ms = 0u128;
+    let mut subexpiry = 0usize;
+    for entry in entries.values() {
+        if !entry.is_live_at(now) {
+            continue;
+        }
+        keys += 1;
+        if let Some(deadline) = entry.expires_at {
+            expires += 1;
+            ttl_sum_ms = ttl_sum_ms.saturating_add(deadline.remaining_ms_at(now));
+        }
+        if matches!(&entry.value, Value::Hash(hash) if hash.has_live_deadlines(now)) {
+            subexpiry += 1;
+        }
+    }
+    // Unlike Redis's sampled EWMA updated during activeExpireCycle, ReRu
+    // scans the live entries once under the dataset lock and reports the exact
+    // mean remaining key-level TTL in milliseconds (0 when no keys expire).
+    let avg_ttl = if expires == 0 {
+        0
+    } else {
+        (ttl_sum_ms / (expires as u128)).min(u128::from(u64::MAX)) as u64
+    };
+    KeyspaceSummary {
+        keys,
+        expires,
+        avg_ttl,
+        subexpiry,
+    }
 }
 
 pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
@@ -561,9 +619,7 @@ impl Eviction {
                     Policy::VolatileTtl => entry
                         .expires_at
                         .unwrap()
-                        .at
-                        .saturating_duration_since(now)
-                        .as_millis()
+                        .remaining_ms_at(now)
                         .min(u128::from(u64::MAX))
                         as u64,
                     Policy::NoEviction => unreachable!(),
@@ -650,7 +706,7 @@ pub fn dataset_bytes(entries: &HashMap<Vec<u8>, Entry>) -> usize {
 pub(crate) fn dataset_bytes_at(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> usize {
     entries
         .iter()
-        .filter(|(_, entry)| entry.expires_at.is_none_or(|at| at.at > now))
+        .filter(|(_, entry)| entry.expires_at.is_none_or(|at| at.is_live_at(now)))
         .fold(0usize, |sum, (key, entry)| {
             sum.saturating_add(entry_bytes(key, entry))
         })

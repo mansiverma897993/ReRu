@@ -1153,3 +1153,52 @@ fn lcs_matches_redis_8() {
 
     compare_owned(&mut ours, &mut redis, &delete);
 }
+
+#[test]
+fn info_keyspace_row_shape_matches_redis_8_10() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    let client::Reply::Array(Some(probe)) = redis.call(&[b"COMMAND", b"INFO", b"HSETEX"]) else {
+        panic!("invalid Redis COMMAND INFO probe")
+    };
+    if matches!(probe.first(), Some(client::Reply::Bulk(None))) {
+        return;
+    }
+
+    let empty_ours = match ours.call(&[b"INFO", b"keyspace"]) {
+        client::Reply::Bulk(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+        other => panic!("unexpected ReRu INFO keyspace reply: {other:?}"),
+    };
+    assert_eq!(empty_ours, "# Keyspace\r\n");
+
+    let key = b"reru-diff:info-keyspace:hash";
+    assert_eq!(redis.call(&[b"HSET", key, b"f1", b"v1"]), integer(1));
+    assert_eq!(ours.call(&[b"HSET", key, b"f1", b"v1"]), integer(1));
+    let redis_info = match redis.call(&[b"INFO", b"keyspace"]) {
+        client::Reply::Bulk(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+        other => panic!("unexpected Redis INFO keyspace reply: {other:?}"),
+    };
+    let ours_info = match ours.call(&[b"INFO", b"keyspace"]) {
+        client::Reply::Bulk(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+        other => panic!("unexpected ReRu INFO keyspace reply: {other:?}"),
+    };
+    let field_names = |info: &str| -> Vec<String> {
+        let row = info
+            .lines()
+            .find_map(|line| line.strip_prefix("db0:"))
+            .unwrap_or_else(|| panic!("missing db0 row in {info:?}"));
+        row.split(',')
+            .map(|pair| pair.split('=').next().unwrap().to_owned())
+            .collect()
+    };
+    assert!(redis_info.starts_with("# Keyspace\r\n"));
+    assert!(ours_info.starts_with("# Keyspace\r\n"));
+    assert_eq!(field_names(&ours_info), field_names(&redis_info));
+
+    redis.call(&[b"DEL", key]);
+    ours.call(&[b"DEL", key]);
+}

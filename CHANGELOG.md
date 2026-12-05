@@ -17,6 +17,11 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added the `keyspace` section to `INFO` (`db0:keys,expires,avg_ttl,subexpiry`),
+  omitting the `db0` row when empty, excluding expired keys, counting live hash
+  keys with field deadlines once in `subexpiry`, and reporting the local mean
+  remaining key-level TTL in milliseconds as `avg_ttl`.
+
 - Added `SLOWLOG GET`, `SLOWLOG LEN`, and `SLOWLOG RESET` with
   `slowlog-log-slower-than` and `slowlog-max-len` in `CONFIG GET`/`CONFIG SET`.
   Entries include client address and name and are truncated like Redis.
