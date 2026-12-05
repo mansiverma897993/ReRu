@@ -546,10 +546,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
                     } else if name.eq_ignore_ascii_case(b"EXPIRETIME") {
                         deadline.unix_ms / 1000 + i64::from(deadline.unix_ms % 1000 >= 500)
                     } else {
-                        let milliseconds = deadline
-                            .at
-                            .saturating_duration_since(Instant::now())
-                            .as_millis();
+                        let milliseconds = deadline.remaining_ms_at(Instant::now());
                         if name.eq_ignore_ascii_case(b"PTTL") {
                             milliseconds as i64
                         } else {

@@ -67,6 +67,17 @@ impl HashValue {
         self.ordered_deadlines.first().map(|(at, _)| *at)
     }
 
+    pub(crate) fn has_live_deadlines(&self, now: Instant) -> bool {
+        self.ordered_deadlines
+            .last()
+            .is_some_and(|(at, _)| *at > now)
+    }
+
+    pub(crate) fn has_live_fields(&self, now: Instant) -> bool {
+        !self.fields.is_empty()
+            && (self.deadlines.len() < self.fields.len() || self.has_live_deadlines(now))
+    }
+
     pub(crate) fn prune(&mut self, now: Instant) -> usize {
         let mut removed = 0;
         while self
