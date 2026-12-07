@@ -11,6 +11,57 @@ fn compare(ours: &mut Client, redis: &mut Client, command: &[&[u8]]) {
     assert_eq!(actual, expected, "reply mismatch for {command:?}");
 }
 
+#[test]
+fn hash_getdel_and_set_cardinality_match_redis_8_10() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    if redis.call(&[b"COMMAND", b"INFO", b"SDIFFCARD"]) == array(vec![client::Reply::Bulk(None)]) {
+        return;
+    }
+    let (hash, set_a, set_b, string) = (
+        b"diff:cards:hash".as_slice(),
+        b"diff:cards:a".as_slice(),
+        b"diff:cards:b".as_slice(),
+        b"diff:cards:str".as_slice(),
+    );
+    let reset = &[b"DEL".as_slice(), hash, set_a, set_b, string];
+    redis.call(reset);
+    for command in [
+        &[b"HSET".as_slice(), hash, b"f\0", b"v\0", b"f2", b"v2"][..],
+        &[b"HGETDEL", hash, b"NOPE", b"1", b"f\0"],
+        &[b"HGETDEL", hash, b"FIELDS", b"0", b"f\0"],
+        &[b"HGETDEL", hash, b"FIELDS", b"2", b"f\0"],
+        &[
+            b"HGETDEL", hash, b"FIELDS", b"3", b"f\0", b"f\0", b"missing",
+        ],
+        &[b"HGETDEL", hash, b"fields", b"1", b"f2"],
+        &[b"HGETDEL", hash, b"FIELDS", b"1", b"f2"],
+        &[b"SADD", set_a, b"1", b"2", b"3"],
+        &[b"SADD", set_b, b"3", b"4"],
+        &[b"SET", string, b"x"],
+        &[b"HGETDEL", string, b"NOPE", b"0", b"f"],
+    ] {
+        compare(&mut ours, &mut redis, command);
+    }
+    for name in [b"SUNIONCARD".as_slice(), b"SDIFFCARD"] {
+        for command in [
+            &[name, b"2", set_a, set_b][..],
+            &[name, b"2", set_a, set_b, b"LIMIT", b"1"],
+            &[name, b"2", set_a, string, b"LIMIT", b"1"],
+            &[name, b"3", set_a, set_b],
+            &[name, b"0", set_a],
+            &[name, b"1", set_a, b"LIMIT", b"-1"],
+        ] {
+            compare(&mut ours, &mut redis, command);
+        }
+    }
+    redis.call(reset);
+}
+
 fn compare_command_metadata(entry: &client::Reply, redis: &mut Client) {
     let client::Reply::Array(Some(fields)) = entry else {
         panic!("invalid COMMAND entry: {entry:?}")
@@ -1101,4 +1152,53 @@ fn lcs_matches_redis_8() {
     }
 
     compare_owned(&mut ours, &mut redis, &delete);
+}
+
+#[test]
+fn info_keyspace_row_shape_matches_redis_8_10() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    let client::Reply::Array(Some(probe)) = redis.call(&[b"COMMAND", b"INFO", b"HSETEX"]) else {
+        panic!("invalid Redis COMMAND INFO probe")
+    };
+    if matches!(probe.first(), Some(client::Reply::Bulk(None))) {
+        return;
+    }
+
+    let empty_ours = match ours.call(&[b"INFO", b"keyspace"]) {
+        client::Reply::Bulk(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+        other => panic!("unexpected ReRu INFO keyspace reply: {other:?}"),
+    };
+    assert_eq!(empty_ours, "# Keyspace\r\n");
+
+    let key = b"reru-diff:info-keyspace:hash";
+    assert_eq!(redis.call(&[b"HSET", key, b"f1", b"v1"]), integer(1));
+    assert_eq!(ours.call(&[b"HSET", key, b"f1", b"v1"]), integer(1));
+    let redis_info = match redis.call(&[b"INFO", b"keyspace"]) {
+        client::Reply::Bulk(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+        other => panic!("unexpected Redis INFO keyspace reply: {other:?}"),
+    };
+    let ours_info = match ours.call(&[b"INFO", b"keyspace"]) {
+        client::Reply::Bulk(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+        other => panic!("unexpected ReRu INFO keyspace reply: {other:?}"),
+    };
+    let field_names = |info: &str| -> Vec<String> {
+        let row = info
+            .lines()
+            .find_map(|line| line.strip_prefix("db0:"))
+            .unwrap_or_else(|| panic!("missing db0 row in {info:?}"));
+        row.split(',')
+            .map(|pair| pair.split('=').next().unwrap().to_owned())
+            .collect()
+    };
+    assert!(redis_info.starts_with("# Keyspace\r\n"));
+    assert!(ours_info.starts_with("# Keyspace\r\n"));
+    assert_eq!(field_names(&ours_info), field_names(&redis_info));
+
+    redis.call(&[b"DEL", key]);
+    ours.call(&[b"DEL", key]);
 }

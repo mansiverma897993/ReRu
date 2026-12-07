@@ -3,7 +3,6 @@ use crate::protocol;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -233,7 +232,6 @@ fn writer_loop(mut stream: TcpStream, output: Arc<Output>) {
 
 #[derive(Default)]
 pub struct Hub {
-    next_id: AtomicU64,
     listeners: Mutex<HashMap<u64, Listener>>,
     pattern_counts: Mutex<HashMap<Vec<u8>, usize>>,
 }
@@ -283,16 +281,14 @@ impl Drop for ClientSubscription<'_> {
     fn drop(&mut self) {
         // A peer dropped by a failed publish may already have removed this
         // entry, and a poisoned lock must not panic during unwinding.
-        let removed = self
-            .hub
-            .listeners
-            .lock()
-            .ok()
-            .and_then(|mut listeners| listeners.remove(&self.id));
+        let removed = self.hub.listeners.lock().ok().and_then(|mut listeners| {
+            let listener = listeners.remove(&self.id)?;
+            self.hub.remove_patterns(&listener.patterns);
+            Some(listener)
+        });
         // Flush and shut down outside the listeners lock so one slow client
         // cannot stall publishers.
         if let Some(listener) = removed {
-            self.hub.remove_patterns(&listener.patterns);
             if let Some(output) = &listener.output {
                 output.finish(Duration::from_millis(250));
             }
@@ -307,11 +303,7 @@ impl ClientSubscription<'_> {
     // RESET drops subscriptions without emitting unsubscribe acknowledgements.
     // Caller holds command_gate so no PUBLISH can race the RESET response.
     pub fn reset(&self) {
-        if let Some(listener) = self.hub.listeners.lock().unwrap().get_mut(&self.id) {
-            listener.channels.clear();
-            self.hub.remove_patterns(&listener.patterns);
-            listener.patterns.clear();
-        }
+        self.hub.clear_subscriptions(&[self.id]);
     }
 
     pub fn active(&self) -> bool {
@@ -488,8 +480,7 @@ impl ClientSubscription<'_> {
 }
 
 impl Hub {
-    pub fn connect(&self, writer: Writer) -> ClientSubscription<'_> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    pub fn connect(&self, id: u64, writer: Writer) -> ClientSubscription<'_> {
         self.listeners.lock().unwrap().insert(
             id,
             Listener {
@@ -502,6 +493,27 @@ impl Hub {
             },
         );
         ClientSubscription { id, hub: self }
+    }
+
+    pub fn clear_subscriptions(&self, clients: &[u64]) {
+        let mut listeners = self.listeners.lock().unwrap();
+        for id in clients {
+            if let Some(listener) = listeners.get_mut(id) {
+                listener.channels.clear();
+                self.remove_patterns(&listener.patterns);
+                listener.patterns.clear();
+            }
+        }
+    }
+
+    pub fn subscription_counts(&self, id: u64) -> (usize, usize) {
+        self.listeners
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map_or((0, 0), |listener| {
+                (listener.channels.len(), listener.patterns.len())
+            })
     }
 
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> usize {

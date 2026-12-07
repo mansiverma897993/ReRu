@@ -23,6 +23,24 @@ fn set_fields(client: &mut Client, key: &[u8], start: usize, end: usize, value: 
     }
 }
 
+fn memory_usage(client: &mut Client, key: &[u8]) -> i64 {
+    match client.call(&[b"MEMORY", b"USAGE", key]) {
+        Reply::Integer(bytes) => bytes,
+        other => panic!("MEMORY USAGE failed: {other:?}"),
+    }
+}
+
+fn used_memory(client: &mut Client) -> i64 {
+    let Reply::Bulk(Some(info)) = client.call(&[b"INFO", b"memory"]) else {
+        panic!("INFO memory should return a bulk string");
+    };
+    String::from_utf8(info)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("used_memory:")?.parse().ok())
+        .expect("INFO memory should report used_memory")
+}
+
 #[test]
 fn rename_copy_and_renamenx_preserve_source_expiry() {
     let server = common::Server::start();
@@ -534,6 +552,255 @@ fn object_encoding_reports_current_contents_after_in_place_writes() {
 }
 
 #[test]
+fn memory_usage_grows_with_value_size_for_every_type() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    let mut total = 0;
+    for (key, create, grow) in [
+        (
+            b"string".as_slice(),
+            &[b"SET".as_slice(), b"string", b"value"] as &[&[u8]],
+            &[b"APPEND".as_slice(), b"string", b"-and-more"] as &[&[u8]],
+        ),
+        (
+            b"list",
+            &[b"RPUSH", b"list", b"a"],
+            &[b"RPUSH", b"list", b"b", b"c"],
+        ),
+        (
+            b"hash",
+            &[b"HSET", b"hash", b"field", b"value"],
+            &[b"HSET", b"hash", b"other", b"value"],
+        ),
+        (b"set", &[b"SADD", b"set", b"a"], &[b"SADD", b"set", b"b"]),
+        (
+            b"zset",
+            &[b"ZADD", b"zset", b"1", b"a"],
+            &[b"ZADD", b"zset", b"2", b"b"],
+        ),
+    ] {
+        assert!(!matches!(client.call(create), Reply::Error(_)));
+        let small = memory_usage(&mut client, key);
+        // The key name and the entry overhead are counted with the value.
+        assert!(small > key.len() as i64);
+        assert!(!matches!(client.call(grow), Reply::Error(_)));
+        let large = memory_usage(&mut client, key);
+        assert!(
+            large > small,
+            "{} did not grow: {small} then {large}",
+            String::from_utf8_lossy(key)
+        );
+        // INFO memory sums the same per-key estimate over the whole dataset.
+        total += large;
+        assert_eq!(used_memory(&mut client), total);
+    }
+}
+
+#[test]
+fn memory_usage_replies_nil_for_missing_and_expired_keys() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"missing"]),
+        Reply::Bulk(None)
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"missing", b"SAMPLES", b"5"]),
+        Reply::Bulk(None)
+    );
+    assert_eq!(
+        client.call(&[b"SET", b"expiring", b"value", b"PX", b"10"]),
+        ok()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"expiring"]),
+        Reply::Bulk(None)
+    );
+}
+
+#[test]
+fn memory_usage_accepts_samples_and_leaves_the_key_unchanged() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    assert_eq!(
+        client.call(&[b"RPUSH", b"list", b"a", b"b", b"c"]),
+        integer(3)
+    );
+    assert_eq!(
+        client.call(&[b"SET", b"expiring", b"value", b"EX", b"100"]),
+        ok()
+    );
+    assert_eq!(watcher.call(&[b"WATCH", b"list", b"expiring"]), ok());
+    let expected = memory_usage(&mut client, b"list");
+    // SAMPLES is validated and ignored, so every count reports the same bytes.
+    for command in [
+        &[b"MEMORY".as_slice(), b"USAGE", b"list", b"SAMPLES", b"0"] as &[&[u8]],
+        &[b"MEMORY", b"USAGE", b"list", b"SAMPLES", b"5"],
+        &[
+            b"MEMORY",
+            b"USAGE",
+            b"list",
+            b"SAMPLES",
+            b"9223372036854775807",
+        ],
+        &[b"memory", b"usage", b"list"],
+        &[b"Memory", b"Usage", b"list", b"samples", b"1"],
+    ] {
+        assert_eq!(client.call(command), integer(expected));
+    }
+    assert!(memory_usage(&mut client, b"expiring") > 0);
+
+    // Reading the estimate is not a write: value, TTL and WATCH are untouched.
+    assert_eq!(
+        client.call(&[b"LRANGE", b"list", b"0", b"-1"]),
+        client::array(vec![bulk(b"a"), bulk(b"b"), bulk(b"c")])
+    );
+    assert_eq!(client.call(&[b"TTL", b"list"]), integer(-1));
+    assert_eq!(client.call(&[b"GET", b"expiring"]), bulk(b"value"));
+    assert!(matches!(client.call(&[b"TTL", b"expiring"]), Reply::Integer(ttl) if ttl > 0));
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"LLEN", b"list"]), client::queued());
+    assert_eq!(watcher.call(&[b"EXEC"]), client::array(vec![integer(3)]));
+}
+
+#[test]
+fn memory_usage_rejects_invalid_arguments() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(client.call(&[b"SET", b"key", b"value"]), ok());
+    assert_eq!(
+        client.call(&[b"MEMORY"]),
+        Reply::Error(b"ERR wrong number of arguments for 'memory' command".to_vec())
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE"]),
+        Reply::Error(b"ERR wrong number of arguments for 'memory|usage' command".to_vec())
+    );
+    assert_eq!(
+        client.call(&[b"memory", b"usage"]),
+        Reply::Error(b"ERR wrong number of arguments for 'memory|usage' command".to_vec())
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"FOO", b"key"]),
+        Reply::Error(b"ERR unknown subcommand 'FOO'. Try MEMORY HELP.".to_vec())
+    );
+    // Options are checked before the key is looked up, so a missing key
+    // reports the same errors as an existing one.
+    for key in [b"key".as_slice(), b"missing"] {
+        for options in [
+            &[b"SAMPLES".as_slice()] as &[&[u8]],
+            &[b"SAMPLES", b"-1"],
+            &[b"SAMPLES", b"5", b"extra"],
+            &[b"COUNT", b"5"],
+            &[b"extra"],
+        ] {
+            let mut command = vec![b"MEMORY".as_slice(), b"USAGE", key];
+            command.extend_from_slice(options);
+            assert_eq!(
+                client.call(&command),
+                Reply::Error(b"ERR syntax error".to_vec()),
+                "{command:?}"
+            );
+        }
+        for count in [b"abc".as_slice(), b"1.5", b"+5", b"9223372036854775808"] {
+            assert_eq!(
+                client.call(&[b"MEMORY", b"USAGE", key, b"SAMPLES", count]),
+                Reply::Error(b"ERR value is not an integer or out of range".to_vec())
+            );
+        }
+    }
+    assert_eq!(client.call(&[b"GET", b"key"]), bulk(b"value"));
+}
+
+#[test]
+fn memory_usage_queue_errors_abort_the_transaction() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    for (command, error) in [
+        (
+            &[b"MEMORY".as_slice()] as &[&[u8]],
+            b"ERR wrong number of arguments for 'memory' command".as_slice(),
+        ),
+        (
+            &[b"MEMORY", b"USAGE"],
+            b"ERR wrong number of arguments for 'memory|usage' command",
+        ),
+        (
+            &[b"MEMORY", b"FOO", b"key"],
+            b"ERR unknown subcommand 'FOO'. Try MEMORY HELP.",
+        ),
+    ] {
+        assert_eq!(client.call(&[b"MULTI"]), ok());
+        assert_eq!(client.call(command), Reply::Error(error.to_vec()));
+        assert_eq!(
+            client.call(&[b"EXEC"]),
+            Reply::Error(b"EXECABORT Transaction discarded because of previous errors.".to_vec())
+        );
+    }
+
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(
+        client.call(&[b"SET", b"queued", b"value"]),
+        client::queued()
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"queued"]),
+        client::queued()
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"queued", b"SAMPLES", b"5"]),
+        client::queued()
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"missing"]),
+        client::queued()
+    );
+    // MULTI checks the subcommand and its arity. Option syntax is reported by
+    // EXEC as that command's reply and does not abort the transaction.
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"queued", b"SAMPLES"]),
+        client::queued()
+    );
+    let replies = client.call(&[b"EXEC"]);
+    let expected = memory_usage(&mut client, b"queued");
+    assert_eq!(
+        replies,
+        client::array(vec![
+            ok(),
+            integer(expected),
+            integer(expected),
+            Reply::Bulk(None),
+            Reply::Error(b"ERR syntax error".to_vec()),
+        ])
+    );
+}
+
+#[test]
+fn memory_usage_does_not_change_lru_order() {
+    let value = vec![b'v'; 100];
+    // The oldest key is evicted first. It must stay the oldest when MEMORY
+    // measures it, and when it merely shares its name with the subcommand.
+    for (oldest, measured) in [(b"a".as_slice(), b"a".as_slice()), (b"USAGE", b"b")] {
+        let server = common::Server::start_with(&[
+            "--maxmemory",
+            "400",
+            "--maxmemory-policy",
+            "allkeys-lru",
+        ]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"SET", oldest, &value]), ok());
+        assert_eq!(client.call(&[b"SET", b"b", &value]), ok());
+        assert!(memory_usage(&mut client, measured) > 0);
+        assert_eq!(client.call(&[b"SET", b"c", &value]), ok());
+        assert_eq!(client.call(&[b"EXISTS", oldest]), integer(0));
+        assert_eq!(client.call(&[b"GET", b"b"]), bulk(&value));
+        assert_eq!(client.call(&[b"GET", b"c"]), bulk(&value));
+    }
+}
+
+#[test]
 fn copy_rejects_identical_source_and_destination() {
     let server = common::Server::start();
     let mut client = Client::new(&server);
@@ -577,4 +844,190 @@ fn copy_rejects_identical_source_and_destination() {
         Reply::Error(message) if message == b"ERR syntax error"
     ));
     assert!(matches!(client.call(&[b"PTTL", b"destination"]), Reply::Integer(ttl) if ttl > 0));
+}
+
+fn info_keyspace(client: &mut Client) -> String {
+    let Reply::Bulk(Some(bytes)) = client.call(&[b"INFO", b"keyspace"]) else {
+        panic!("INFO keyspace should return a bulk string");
+    };
+    String::from_utf8(bytes).unwrap()
+}
+
+fn parse_db0_row(info: &str) -> (usize, usize, u64, usize) {
+    let row = info
+        .lines()
+        .find_map(|line| line.strip_prefix("db0:"))
+        .unwrap_or_else(|| panic!("expected db0 row in: {info:?}"));
+    let mut parts = row.split(',');
+    let keys = parts
+        .next()
+        .and_then(|part| part.strip_prefix("keys="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing keys in {row:?}"));
+    let expires = parts
+        .next()
+        .and_then(|part| part.strip_prefix("expires="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing expires in {row:?}"));
+    let avg_ttl = parts
+        .next()
+        .and_then(|part| part.strip_prefix("avg_ttl="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing avg_ttl in {row:?}"));
+    let subexpiry = parts
+        .next()
+        .and_then(|part| part.strip_prefix("subexpiry="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing subexpiry in {row:?}"));
+    assert!(parts.next().is_none(), "unexpected extra fields in {row:?}");
+    (keys, expires, avg_ttl, subexpiry)
+}
+
+#[test]
+fn info_keyspace_tracks_keys_ttls_hash_subexpiry_and_empty_state() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+
+    // Empty database omits the db0 row.
+    assert_eq!(info_keyspace(&mut client), "# Keyspace\r\n");
+    let Reply::Bulk(Some(full)) = client.call(&[b"INFO"]) else {
+        panic!("INFO should return a bulk string");
+    };
+    let full = String::from_utf8(full).unwrap();
+    assert!(full.contains("\r\n\r\n# Keyspace\r\n"));
+    assert!(!full.contains("db0:"));
+
+    // Persistent keys across types.
+    assert_eq!(client.call(&[b"SET", b"persist1", b"a"]), ok());
+    assert_eq!(client.call(&[b"SADD", b"set1", b"x"]), integer(1));
+    assert_eq!(
+        client.call(&[b"HSET", b"hash_plain", b"f1", b"v1"]),
+        integer(1)
+    );
+    assert_eq!(
+        info_keyspace(&mut client),
+        "# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0,subexpiry=0\r\n"
+    );
+
+    // Key-level TTLs contribute to expires and avg_ttl (in ms).
+    assert_eq!(
+        client.call(&[b"SET", b"ttl_a", b"v1", b"PX", b"20000"]),
+        ok()
+    );
+    assert_eq!(
+        client.call(&[b"SET", b"ttl_b", b"v2", b"PX", b"40000"]),
+        ok()
+    );
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (5, 2, 0));
+    assert!(
+        (25_000..=30_000).contains(&avg_ttl),
+        "expected avg_ttl near 30000 ms, got {avg_ttl}"
+    );
+
+    // Multiple expiring fields on one hash count once in subexpiry.
+    assert_eq!(
+        client.call(&[
+            b"HSET",
+            b"hash_exp",
+            b"f1",
+            b"v1",
+            b"f2",
+            b"v2",
+            b"f3",
+            b"v3",
+        ]),
+        integer(3)
+    );
+    assert_eq!(
+        client.call(&[
+            b"HPEXPIRE",
+            b"hash_exp",
+            b"30000",
+            b"FIELDS",
+            b"2",
+            b"f1",
+            b"f2",
+        ]),
+        client::array(vec![integer(1), integer(1)])
+    );
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (6, 2, 1));
+    assert!((25_000..=30_000).contains(&avg_ttl));
+
+    // A hash key with both a key TTL and a field TTL counts in both expires and subexpiry.
+    assert_eq!(
+        client.call(&[b"HPEXPIRE", b"hash_plain", b"30000", b"FIELDS", b"1", b"f1"]),
+        client::array(vec![integer(1)])
+    );
+    assert_eq!(
+        client.call(&[b"PEXPIRE", b"hash_plain", b"50000"]),
+        integer(1)
+    );
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (6, 3, 2));
+    assert!(
+        (31_000..=37_000).contains(&avg_ttl),
+        "expected avg_ttl near 36666 ms, got {avg_ttl}"
+    );
+
+    // Expired keys and hashes whose fields all expired are excluded.
+    // A hash with a live field and an expired field stays in keys but leaves subexpiry.
+    assert_eq!(
+        client.call(&[b"SET", b"short_key", b"v", b"PX", b"30"]),
+        ok()
+    );
+    assert_eq!(
+        client.call(&[b"HSET", b"short_hash", b"f1", b"v1"]),
+        integer(1)
+    );
+    assert_eq!(
+        client.call(&[b"HPEXPIRE", b"short_hash", b"30", b"FIELDS", b"1", b"f1"]),
+        client::array(vec![integer(1)])
+    );
+    assert_eq!(
+        client.call(&[b"HSET", b"mixed_hash", b"keep", b"v1", b"temp", b"v2"]),
+        integer(2)
+    );
+    assert_eq!(
+        client.call(&[b"HPEXPIRE", b"mixed_hash", b"30", b"FIELDS", b"1", b"temp"]),
+        client::array(vec![integer(1)])
+    );
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let Reply::Bulk(Some(upper)) = client.call(&[b"INFO", b"KEYSPACE"]) else {
+        panic!("INFO KEYSPACE should return a bulk string");
+    };
+    let (keys, expires, _, subexpiry) = parse_db0_row(&String::from_utf8(upper).unwrap());
+    assert_eq!((keys, expires, subexpiry), (7, 3, 2));
+
+    // Deleting one key updates counts, and deleting the rest returns to empty.
+    assert_eq!(client.call(&[b"DEL", b"ttl_a"]), integer(1));
+    let (keys, expires, avg_ttl, subexpiry) = parse_db0_row(&info_keyspace(&mut client));
+    assert_eq!((keys, expires, subexpiry), (6, 2, 2));
+    assert!(
+        (40_000..=45_500).contains(&avg_ttl),
+        "expected avg_ttl near 45000 ms, got {avg_ttl}"
+    );
+
+    assert_eq!(
+        client.call(&[
+            b"DEL",
+            b"persist1",
+            b"set1",
+            b"hash_plain",
+            b"ttl_b",
+            b"hash_exp",
+            b"mixed_hash",
+        ]),
+        integer(6)
+    );
+    assert_eq!(info_keyspace(&mut client), "# Keyspace\r\n");
+
+    let Reply::Bulk(Some(combo)) = client.call(&[b"INFO", b"memory", b"keyspace"]) else {
+        panic!("INFO memory keyspace should return a bulk string");
+    };
+    let combo = String::from_utf8(combo).unwrap();
+    assert!(combo.contains("# Memory\r\n"));
+    assert!(combo.ends_with("\r\n\r\n# Keyspace\r\n"));
 }

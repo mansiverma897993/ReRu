@@ -6,7 +6,7 @@ use crate::{
     streams::{Stream, StreamEntry, StreamId},
     Entry, Store, Value,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -138,7 +138,7 @@ fn missing_group(key: &[u8], group: &[u8]) -> Vec<u8> {
     reply.extend_from_slice(b"'\r\n");
     reply
 }
-fn stream_mut<'a>(entries: &'a mut HashMap<Vec<u8>, Entry>, key: &[u8]) -> Result<&'a mut Stream> {
+fn stream_mut<'a>(entries: &'a mut crate::Dataset, key: &[u8]) -> Result<&'a mut Stream> {
     remove_expired(entries, key);
     match entries.get_mut(key) {
         Some(Entry {
@@ -588,6 +588,9 @@ pub fn blocking_read(
             return Ok(b"*-1\r\n".to_vec());
         }
         let gate = store.command_gate.lock().unwrap();
+        if probe.killed() {
+            return Ok(b"*-1\r\n".to_vec());
+        }
         let response = crate::execute_checked(command, store, false);
         crate::save_and_publish(store)?;
         if response != b"*-1\r\n"
@@ -599,7 +602,7 @@ pub fn blocking_read(
         let entries = store.entries.lock().unwrap();
         drop(gate);
         let Some(entries) = crate::wait_for_change(store, entries, deadline, Some(probe)) else {
-            return Ok(response);
+            return Ok(crate::blocking_timeout_reply(Some(probe)));
         };
         drop(entries);
     }

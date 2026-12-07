@@ -1,25 +1,293 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::io;
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
+/// How `CLIENT UNBLOCK` must release a waiting client.
+#[derive(Clone, Copy)]
+pub enum UnblockMode {
+    Timeout = 1,
+    Error = 2,
+}
+
+// Winsock shutdown can leave a read pending on another thread. Bound the
+// wait there so the connection handler can see the kill flag and clean up.
+const READ_POLL: Option<Duration> = if cfg!(windows) {
+    Some(Duration::from_millis(200))
+} else {
+    None
+};
+
+#[derive(Default)]
+pub struct Registry(Mutex<HashMap<u64, Arc<LiveClient>>>);
+
+struct LiveClient {
+    id: u64,
+    peer: String,
+    local: SocketAddr,
+    created: Instant,
+    socket: TcpStream,
+    killed: AtomicBool,
+    blocked: AtomicBool,
+    unblock: AtomicU8,
+    activity: Mutex<Activity>,
+}
+
+struct Activity {
+    name: String,
+    last_command: &'static str,
+    last_activity: Instant,
+    queued: Option<usize>,
+    replica: bool,
+}
+
+pub struct ClientSnapshot {
+    pub id: u64,
+    pub peer: String,
+    pub local: SocketAddr,
+    pub name: String,
+    pub age: u64,
+    pub idle: u64,
+    pub last_command: &'static str,
+    pub queued: Option<usize>,
+    pub replica: bool,
+}
+
+pub struct Registration<'a> {
+    registry: &'a Registry,
+    id: u64,
+    client: Arc<LiveClient>,
+}
+
+impl Registry {
+    pub fn register(
+        &self,
+        id: u64,
+        peer: SocketAddr,
+        local: SocketAddr,
+        socket: &TcpStream,
+    ) -> io::Result<Registration<'_>> {
+        let now = Instant::now();
+        let client = Arc::new(LiveClient {
+            id,
+            peer: peer.to_string(),
+            local,
+            created: now,
+            socket: socket.try_clone()?,
+            killed: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
+            unblock: AtomicU8::new(0),
+            activity: Mutex::new(Activity {
+                name: String::new(),
+                last_command: "NULL",
+                last_activity: now,
+                queued: None,
+                replica: false,
+            }),
+        });
+        self.0.lock().unwrap().insert(id, Arc::clone(&client));
+        Ok(Registration {
+            registry: self,
+            id,
+            client,
+        })
+    }
+
+    pub fn snapshots(&self, ids: Option<&[u64]>) -> Vec<ClientSnapshot> {
+        let mut clients: Vec<_> = {
+            let clients = self.0.lock().unwrap();
+            match ids {
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(|id| clients.get(id).cloned())
+                    .collect(),
+                None => clients.values().cloned().collect(),
+            }
+        };
+        if ids.is_none() {
+            clients.sort_unstable_by_key(|client| client.id);
+        }
+        let now = Instant::now();
+        clients
+            .iter()
+            .filter(|client| !client.killed.load(Ordering::Relaxed))
+            .map(|client| {
+                let activity = client.activity.lock().unwrap();
+                ClientSnapshot {
+                    id: client.id,
+                    peer: client.peer.clone(),
+                    local: client.local,
+                    name: activity.name.clone(),
+                    age: now.saturating_duration_since(client.created).as_secs(),
+                    idle: now
+                        .saturating_duration_since(activity.last_activity)
+                        .as_secs(),
+                    last_command: activity.last_command,
+                    queued: activity.queued,
+                    replica: activity.replica,
+                }
+            })
+            .collect()
+    }
+
+    pub fn kill(
+        &self,
+        caller: u64,
+        id: Option<u64>,
+        addr: Option<&[u8]>,
+        skip_me: bool,
+    ) -> Vec<u64> {
+        let clients = self.0.lock().unwrap();
+        let mut killed = Vec::new();
+        for (&target, client) in clients.iter() {
+            if (skip_me && target == caller)
+                || id.is_some_and(|id| id != target)
+                || addr.is_some_and(|addr| addr != client.peer.as_bytes())
+                || client.killed.swap(true, Ordering::Relaxed)
+            {
+                continue;
+            }
+            killed.push(target);
+            // Shutdown wakes reads and writes without waiting for the handler.
+            // The caller exits its loop after writing its reply.
+            if target != caller {
+                let _ = client.socket.shutdown(Shutdown::Both);
+            }
+        }
+        killed
+    }
+
+    /// Marks a waiting client for release. Returns false unless the client is
+    /// currently blocked, so the caller can report an accurate count.
+    pub fn unblock(&self, id: u64, mode: UnblockMode) -> bool {
+        let clients = self.0.lock().unwrap();
+        let Some(client) = clients.get(&id) else {
+            return false;
+        };
+        if client.killed.load(Ordering::Relaxed) || !client.blocked.load(Ordering::Acquire) {
+            return false;
+        }
+        client.unblock.store(mode as u8, Ordering::Release);
+        true
+    }
+}
+
+impl Registration<'_> {
+    pub fn killed(&self) -> bool {
+        self.client.killed.load(Ordering::Relaxed)
+    }
+
+    /// Marks this connection blocked until the returned guard is dropped.
+    /// Any earlier unblock request is cleared first.
+    pub fn begin_block(&self) -> Blocking<'_> {
+        self.client.unblock.store(0, Ordering::Relaxed);
+        self.client.blocked.store(true, Ordering::Release);
+        Blocking(&self.client)
+    }
+
+    pub fn record_command(&self, name: &'static str) {
+        let mut activity = self.client.activity.lock().unwrap();
+        activity.last_command = name;
+        activity.last_activity = Instant::now();
+    }
+
+    pub fn set_queued(&self, count: Option<usize>) {
+        self.client.activity.lock().unwrap().queued = count;
+    }
+
+    pub fn mark_replica(&self) {
+        self.client.activity.lock().unwrap().replica = true;
+    }
+
+    pub fn name(&self) -> String {
+        self.client.activity.lock().unwrap().name.clone()
+    }
+
+    pub fn set_name(&self, name: &[u8]) {
+        let mut activity = self.client.activity.lock().unwrap();
+        activity.name.clear();
+        activity.name.push_str(&String::from_utf8_lossy(name));
+    }
+
+    pub fn disconnect_probe(&self) -> io::Result<DisconnectProbe<'_>> {
+        self.client
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(1)))?;
+        Ok(DisconnectProbe(&self.client))
+    }
+
+    pub fn reader(&self) -> io::Result<SocketReader<'_>> {
+        self.client.socket.set_read_timeout(READ_POLL)?;
+        Ok(SocketReader(&self.client))
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.registry.0.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub struct SocketReader<'a>(&'a LiveClient);
+
+impl Read for SocketReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !self.0.killed.load(Ordering::Relaxed) {
+            match (&self.0.socket).read(buf) {
+                // Retry inside Read so a timeout in the middle of a RESP
+                // frame preserves parser progress and the bytes already read.
+                Err(error)
+                    if READ_POLL.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    continue
+                }
+                result => return result,
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// Marks the connection as blocked for as long as it is held.
+pub struct Blocking<'a>(&'a LiveClient);
+
+impl Drop for Blocking<'_> {
+    fn drop(&mut self) {
+        self.0.blocked.store(false, Ordering::Release);
+    }
+}
+
 /// A short read timeout lets a blocked command observe FIN/RST without a
 /// second thread or consuming bytes from the client's command stream.
-pub struct DisconnectProbe(TcpStream);
+pub struct DisconnectProbe<'a>(&'a LiveClient);
 
-impl DisconnectProbe {
-    pub fn new(stream: &TcpStream) -> io::Result<Self> {
-        let probe = stream.try_clone()?;
-        probe.set_read_timeout(Some(Duration::from_millis(1)))?;
-        Ok(Self(probe))
+impl DisconnectProbe<'_> {
+    pub fn killed(&self) -> bool {
+        self.0.killed.load(Ordering::Relaxed)
+    }
+
+    pub fn unblocked(&self) -> bool {
+        self.0.unblock.load(Ordering::Acquire) != 0
+    }
+
+    pub fn unblocked_with_error(&self) -> bool {
+        self.0.unblock.load(Ordering::Acquire) == UnblockMode::Error as u8
     }
 
     pub fn disconnected(&self) -> bool {
-        match self.0.peek(&mut [0; 1]) {
+        if self.killed() {
+            return true;
+        }
+        match self.0.socket.peek(&mut [0; 1]) {
             Ok(0) => true,
             Ok(_) => false,
             Err(error)
@@ -37,11 +305,10 @@ impl DisconnectProbe {
     }
 }
 
-impl Drop for DisconnectProbe {
+impl Drop for DisconnectProbe<'_> {
     fn drop(&mut self) {
-        // Clones share the socket option; restore blocking reads before the
-        // command loop reads another request on this connection.
-        let _ = self.0.set_read_timeout(None);
+        // Clones share the timeout. Restore the command reader's setting.
+        let _ = self.0.socket.set_read_timeout(READ_POLL);
     }
 }
 

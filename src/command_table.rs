@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::protocol;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 const COMMANDS: &[&str] = &[
     "acl|whoami",
@@ -28,9 +29,12 @@ const COMMANDS: &[&str] = &[
     "client|getname",
     "client|id",
     "client|info",
+    "client|kill",
+    "client|list",
     "client|reply",
     "client|setinfo",
     "client|setname",
+    "client|unblock",
     "cluster|keyslot",
     "cluster|setslot",
     "cluster|shards",
@@ -72,6 +76,7 @@ const COMMANDS: &[&str] = &[
     "hexpireat",
     "hexpiretime",
     "hget",
+    "hgetdel",
     "hgetall",
     "hgetex",
     "hincrby",
@@ -116,6 +121,7 @@ const COMMANDS: &[&str] = &[
     "lset",
     "ltrim",
     "lmpop",
+    "memory|usage",
     "mget",
     "migrate",
     "mset",
@@ -152,6 +158,7 @@ const COMMANDS: &[&str] = &[
     "scan",
     "scard",
     "sdiff",
+    "sdiffcard",
     "sdiffstore",
     "select",
     "set",
@@ -163,6 +170,9 @@ const COMMANDS: &[&str] = &[
     "sintercard",
     "sinterstore",
     "sismember",
+    "slowlog|get",
+    "slowlog|len",
+    "slowlog|reset",
     "smembers",
     "smismember",
     "smove",
@@ -174,6 +184,7 @@ const COMMANDS: &[&str] = &[
     "substr",
     "subscribe",
     "sunion",
+    "sunioncard",
     "sunionstore",
     "time",
     "touch",
@@ -275,7 +286,7 @@ fn metadata(name: &str) -> Metadata {
         | "incrbyfloat" | "latency|history" | "hget" | "hstrlen" | "sismember" | "zscore"
         | "rpoplpush" | "rename" | "renamenx" | "lindex" | "hexists" | "object|encoding"
         | "object|refcount" => 3,
-        "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hgetex" => -5,
+        "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hgetex" | "hgetdel" => -5,
         "config|resetstat" => 2,
         "client|setinfo" | "hincrby" | "hincrbyfloat" | "hsetnx" | "smove" | "lset" | "lrem"
         | "zcount" | "zlexcount" | "zremrangebyrank" | "zremrangebyscore" | "zremrangebylex" => 4,
@@ -286,21 +297,24 @@ fn metadata(name: &str) -> Metadata {
         "restore" => -4,
         "zincrby" => 4,
         "client" | "config" | "acl" | "xgroup" | "xinfo" | "cluster" | "latency"
-        | "latency|reset" | "object" => -2,
-        "config|get" => -3,
+        | "latency|reset" | "object" | "memory" | "slowlog" => -2,
+        "client|unblock" => -3,
+        "slowlog|get" | "slowlog|len" | "slowlog|reset" => 2,
+        "config|get" | "memory|usage" => -3,
         "config|set" => -4,
         "acl|whoami" => 2,
-        "auth" | "pubsub" | "getex" | "lpop" | "rpop" | "hrandfield" | "spop" | "srandmember"
-        | "zpopmin" | "zpopmax" | "pfadd" | "pfcount" | "pfmerge" | "scan" | "touch" | "mget"
-        | "del" | "unlink" | "exists" | "watch" | "sunion" | "sinter" | "sdiff" | "bitcount"
-        | "bitfield" | "bitfield_ro" | "command|info" => -2,
-        "set" | "mset" | "msetnx" | "lcs" => -3,
+        "auth" | "pubsub" | "client|list" | "getex" | "lpop" | "rpop" | "hrandfield" | "spop"
+        | "srandmember" | "zpopmin" | "zpopmax" | "pfadd" | "pfcount" | "pfmerge" | "scan"
+        | "touch" | "mget" | "del" | "unlink" | "exists" | "watch" | "sunion" | "sinter"
+        | "sdiff" | "bitcount" | "bitfield" | "bitfield_ro" | "command|info" => -2,
+        "set" | "mset" | "msetnx" | "lcs" | "client|kill" => -3,
         "setex" | "psetex" | "setrange" | "setbit" | "xgroup|destroy" => 4,
         "hset" | "hmset" | "zadd" => -4,
         "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "hsetex" => -6,
         "hdel" | "hmget" | "smismember" | "zmscore" | "xdel" | "hscan" | "sscan" | "zscan"
-        | "sintercard" | "zintercard" | "xpending" | "zrank" | "zrevrank" | "lpos" | "zunion"
-        | "zinter" | "zdiff" | "expire" | "pexpire" | "expireat" | "pexpireat" | "copy" => -3,
+        | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "xpending" | "zrank"
+        | "zrevrank" | "lpos" | "zunion" | "zinter" | "zdiff" | "expire" | "pexpire"
+        | "expireat" | "pexpireat" | "copy" => -3,
         "sadd" | "srem" | "zrem" | "rpush" | "lpush" | "rpushx" | "lpushx" | "blpop" | "brpop"
         | "bzpopmin" | "bzpopmax" => -3,
         "subscribe" | "psubscribe" => -2,
@@ -337,18 +351,18 @@ fn metadata(name: &str) -> Metadata {
 
     let (first_key, last_key, key_step) = match name {
         "command" | "command|count" | "command|info" | "acl" | "acl|whoami" | "auth" | "asking"
-        | "migrate" | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
+        | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
         | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|getname"
-        | "client|id" | "client|info" | "client|reply" | "client|setinfo" | "client|setname"
-        | "config" | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize"
-        | "echo" | "exec" | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave"
-        | "multi" | "object" | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish"
-        | "quit" | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time"
-        | "unwatch" | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
+        | "client|id" | "client|info" | "client|kill" | "client|list" | "client|reply"
+        | "client|setinfo" | "client|setname" | "client|unblock" | "config" | "config|get"
+        | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo" | "exec"
+        | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi" | "object"
+        | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit" | "randomkey"
+        | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
+        | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
         | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
-        | "zmpop" | "bzmpop" | "sintercard" | "zintercard" | "zdiff" | "zinter" | "zunion" => {
-            (0, 0, 0)
-        }
+        | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"
+        | "zdiff" | "zinter" | "zunion" | "memory" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),
@@ -359,6 +373,7 @@ fn metadata(name: &str) -> Metadata {
         | "pfcount" | "pfmerge" | "touch" => (1, -1, 1),
         "blpop" | "brpop" | "bzpopmin" | "bzpopmax" => (1, -2, 1),
         "bitop" => (2, -1, 1),
+        "migrate" => (3, 3, 1),
         "xgroup|create"
         | "xgroup|setid"
         | "xgroup|destroy"
@@ -368,7 +383,8 @@ fn metadata(name: &str) -> Metadata {
         | "xinfo|consumers"
         | "xinfo|stream"
         | "object|encoding"
-        | "object|refcount" => (2, 2, 1),
+        | "object|refcount"
+        | "memory|usage" => (2, 2, 1),
         _ => (1, 1, 1),
     };
 
@@ -377,6 +393,55 @@ fn metadata(name: &str) -> Metadata {
         first_key,
         last_key,
         key_step,
+    }
+}
+
+pub(crate) fn activity_name(command: &[Vec<u8>]) -> &'static str {
+    static NAMES: LazyLock<HashMap<&'static str, bool>> = LazyLock::new(|| {
+        let mut names = HashMap::new();
+        for &name in COMMANDS.iter().chain(&[
+            "pubsub|channels",
+            "pubsub|numpat",
+            "pubsub|numsub",
+            "replsync",
+        ]) {
+            if let Some((root, _)) = name.split_once('|') {
+                names.insert(root, true);
+            }
+            names.entry(name).or_insert(false);
+        }
+        names
+    });
+    let mut name = [0u8; 64];
+    let root_len = command[0].len();
+    if root_len >= name.len() || command[0].contains(&b'|') {
+        return "NULL";
+    }
+    name[..root_len].copy_from_slice(&command[0]);
+    name[..root_len].make_ascii_lowercase();
+    let Ok(root) = std::str::from_utf8(&name[..root_len]) else {
+        return "NULL";
+    };
+    match NAMES.get_key_value(root) {
+        Some((&root, false)) => root,
+        Some((_, true)) => {
+            let Some(sub) = command.get(1) else {
+                return "NULL";
+            };
+            let start = root_len + 1;
+            if sub.len() > name.len() - start {
+                return "NULL";
+            }
+            let end = start + sub.len();
+            name[root_len] = b'|';
+            name[start..end].copy_from_slice(sub);
+            name[start..end].make_ascii_lowercase();
+            std::str::from_utf8(&name[..end])
+                .ok()
+                .and_then(|name| NAMES.get_key_value(name))
+                .map_or("NULL", |(name, _)| *name)
+        }
+        None => "NULL",
     }
 }
 
@@ -467,7 +532,10 @@ pub(crate) fn queued_arity(command: &[Vec<u8>]) -> Option<bool> {
 /// Commands with dynamic key positions need their own argument parser.
 pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
     let root = String::from_utf8_lossy(command.first()?).to_ascii_lowercase();
-    let name = if matches!(root.as_str(), "xgroup" | "xinfo" | "cluster" | "object") {
+    let name = if matches!(
+        root.as_str(),
+        "xgroup" | "xinfo" | "cluster" | "object" | "memory"
+    ) {
         let subcommand = String::from_utf8_lossy(command.get(1)?).to_ascii_lowercase();
         format!("{root}|{subcommand}")
     } else {
@@ -485,9 +553,11 @@ pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
         (count > 0 && end <= command.len()).then(|| (keys_at..end).collect::<Vec<_>>())
     };
     match root.as_str() {
-        "lmpop" | "zmpop" | "sintercard" | "zintercard" | "zunion" | "zinter" | "zdiff" => {
-            return count_range(1, 2)
-        }
+        // The migration handler validates slot ownership and returns NOKEY
+        // when the source lacks the key, even while the slot is migrating.
+        "migrate" => return Some(Vec::new()),
+        "lmpop" | "zmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zunion"
+        | "zinter" | "zdiff" => return count_range(1, 2),
         "blmpop" | "bzmpop" => return count_range(2, 3),
         "zunionstore" | "zinterstore" | "zdiffstore" => {
             let mut indices = vec![1];
@@ -651,6 +721,8 @@ mod tests {
             ("randomkey", (1, 0, 0, 0)),
             ("publish", (3, 0, 0, 0)),
             ("lcs", (-3, 1, 2, 1)),
+            ("memory", (-2, 0, 0, 0)),
+            ("memory|usage", (-3, 2, 2, 1)),
         ] {
             let actual = metadata(name);
             assert_eq!(
@@ -679,6 +751,7 @@ mod tests {
         check(&[b"LMPOP", b"2", b"a", b"b", b"LEFT"], &[2, 3]);
         check(&[b"ZUNIONSTORE", b"out", b"2", b"a", b"b"], &[1, 3, 4]);
         check(&[b"XGROUP", b"CREATE", b"stream", b"group", b"$"], &[2]);
+        check(&[b"MEMORY", b"USAGE", b"key", b"SAMPLES", b"5"], &[2]);
         check(&[b"CLUSTER", b"KEYSLOT", b"a"], &[]);
         check(&[b"LCS", b"a", b"b", b"IDX", b"WITHMATCHLEN"], &[1, 2]);
     }

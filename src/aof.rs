@@ -159,7 +159,7 @@ pub fn bgrewrite(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             return protocol::error("Cannot read append only file");
         }
     };
-    let entries = store.entries.lock().unwrap().clone();
+    let entries = store.entries.lock().unwrap().snapshot();
     let worker_store = Arc::clone(store);
     let result = std::thread::Builder::new()
         .name("aof-rewrite".into())

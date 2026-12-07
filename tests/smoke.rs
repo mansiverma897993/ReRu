@@ -756,3 +756,89 @@ fn replica_receives_initial_snapshot_and_later_writes() {
         b"-READONLY You can't write against a read only replica.\r\n",
     );
 }
+
+#[test]
+fn replication_stream_sends_only_changed_keys_after_initial_sync() {
+    fn read_frame(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut length = [0; 8];
+        stream.read_exact(&mut length).unwrap();
+        let mut frame = vec![0; u64::from_be_bytes(length) as usize];
+        stream.read_exact(&mut frame).unwrap();
+        frame
+    }
+
+    let primary = common::Server::start();
+    let mut writer = primary.connect().unwrap();
+    writer
+        .write_all(&command(&[b"SET", b"unrelated", &vec![b'x'; 128 * 1024]]))
+        .unwrap();
+    read_exact_response(&mut writer, b"+OK\r\n");
+    let mut replica_link = primary.connect().unwrap();
+    replica_link.write_all(&command(&[b"REPLSYNC"])).unwrap();
+    let initial = read_frame(&mut replica_link);
+    assert!(initial.len() >= 128 * 1024);
+
+    writer
+        .write_all(&command(&[b"SET", b"new\0key", b"value"]))
+        .unwrap();
+    read_exact_response(&mut writer, b"+OK\r\n");
+    let delta = read_frame(&mut replica_link);
+    assert!(delta.len() < 128, "update was {} bytes", delta.len());
+    assert!(delta.windows(7).any(|bytes| bytes == b"new\0key"));
+}
+
+#[test]
+fn replica_persists_transaction_updates_and_deletions_without_losing_unrelated_keys() {
+    let directory = common::temp_path("reru-replica", "");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("replica.snap");
+    let snapshot = path.to_str().unwrap();
+    let primary = common::Server::start();
+    let mut writer = primary.connect().unwrap();
+    writer
+        .write_all(&command(&[b"MSET", b"keep", b"steady", b"remove", b"old"]))
+        .unwrap();
+    read_exact_response(&mut writer, b"+OK\r\n");
+    let replica = common::Server::start_with(&[
+        "--replicaof",
+        "127.0.0.1",
+        &primary.port.to_string(),
+        "--snapshot",
+        snapshot,
+    ]);
+    wait_for_value(&replica, b"remove", b"old");
+
+    let requests = [
+        command(&[b"MULTI"]),
+        command(&[b"DEL", b"remove"]),
+        command(&[b"SET", b"new\0key", b"new\0value"]),
+        command(&[b"EXEC"]),
+    ];
+    writer.write_all(&requests.concat()).unwrap();
+    read_exact_response(
+        &mut writer,
+        b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:1\r\n+OK\r\n",
+    );
+    wait_for_value(&replica, b"new\0key", b"new\0value");
+    assert_eq!(get_value(&replica, b"remove"), None);
+    assert_eq!(
+        get_value(&replica, b"keep").as_deref(),
+        Some(b"steady".as_slice())
+    );
+    drop(replica);
+
+    let recovered = common::Server::start_with(&["--snapshot", snapshot]);
+    assert_eq!(get_value(&recovered, b"remove"), None);
+    assert_eq!(
+        get_value(&recovered, b"keep").as_deref(),
+        Some(b"steady".as_slice())
+    );
+    assert_eq!(
+        get_value(&recovered, b"new\0key").as_deref(),
+        Some(b"new\0value".as_slice())
+    );
+    drop(recovered);
+    std::fs::remove_file(path.with_extension("bak")).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}

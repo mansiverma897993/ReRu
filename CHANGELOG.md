@@ -8,7 +8,40 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- ReRu replicas receive one initial snapshot, then batches containing only
+  changed keys. Primary and replica must both use the new `RERUREP2` format.
+- `SET` under `noeviction` checks growth before writing and avoids cloning the
+  dataset. Overwrites that do not grow the dataset also skip the full estimate.
+
 ### Added
+
+- Added the `keyspace` section to `INFO` (`db0:keys,expires,avg_ttl,subexpiry`),
+  omitting the `db0` row when empty, excluding expired keys, counting live hash
+  keys with field deadlines once in `subexpiry`, and reporting the local mean
+  remaining key-level TTL in milliseconds as `avg_ttl`.
+
+- Added `SLOWLOG GET`, `SLOWLOG LEN`, and `SLOWLOG RESET` with
+  `slowlog-log-slower-than` and `slowlog-max-len` in `CONFIG GET`/`CONFIG SET`.
+  Entries include client address and name and are truncated like Redis.
+  Blocking commands are not recorded, so wait time is not reported as command
+  duration.
+
+- Added `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]` to release a client blocked
+  in a list, sorted-set, or stream command and report whether it was blocked.
+
+- Added `CLIENT LIST` with live connection fields, client ID filters, and type
+  filters for regular clients, subscribers, and connected ReRu replicas.
+
+- Added `CLIENT KILL` to disconnect matching clients by ID or peer address,
+  with `SKIPME` and cleanup for subscriptions, watches and blocked commands.
+
+- Added `HGETDEL` and exact `SUNIONCARD` and `SDIFFCARD` with `LIMIT`.
+
+- Added `MEMORY USAGE key [SAMPLES count]`, which reports ReRu's logical
+  per-key estimate (key name, value and entry overhead) rather than allocator
+  memory or process RSS. `SAMPLES` is validated and ignored.
 
 - Added connection-local `CLIENT REPLY ON|OFF|SKIP` with raw RESP reply
   suppression, pipeline and transaction handling, and RESET recovery.
@@ -23,6 +56,11 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- Keyspace `SCAN` no longer sorts the whole keyspace per page or skips stable
+  keys when another client deletes or inserts unrelated keys. Treat cursors as
+  opaque and continue through empty pages until the response cursor is `0`.
+
+- `COMMAND INFO MIGRATE` reports Redis's legacy key position.
 - `MULTI` now uses `COMMAND` arity metadata for ordinary commands: variadic
   commands queue at their minimum arity and report invalid argument shapes in
   `EXEC`, while fixed-arity errors still abort at queue time.

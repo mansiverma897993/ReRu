@@ -10,6 +10,7 @@ mod cluster;
 mod collections;
 mod command_table;
 mod connection;
+mod dataset;
 mod eviction;
 mod expiry;
 mod geo;
@@ -22,11 +23,13 @@ mod protocol;
 mod pubsub;
 mod rdb;
 mod replication;
+mod slowlog;
 mod sorted_sets;
 mod stream_groups;
 mod streams;
 mod vector_sets;
 
+use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -55,6 +58,16 @@ pub(crate) struct Deadline {
     pub(crate) unix_ms: i64,
 }
 
+impl Deadline {
+    pub(crate) fn is_live_at(self, now: Instant) -> bool {
+        self.at > now
+    }
+
+    pub(crate) fn remaining_ms_at(self, now: Instant) -> u128 {
+        self.at.saturating_duration_since(now).as_millis()
+    }
+}
+
 /// Current wall-clock milliseconds since the Unix epoch.
 pub(crate) fn unix_millis() -> i64 {
     SystemTime::now()
@@ -70,8 +83,16 @@ struct Entry {
     expires_at: Option<Deadline>,
 }
 
+impl Entry {
+    fn is_live_at(&self, now: Instant) -> bool {
+        self.expires_at
+            .is_none_or(|deadline| deadline.is_live_at(now))
+            && !matches!(&self.value, Value::Hash(hash) if !hash.has_live_fields(now))
+    }
+}
+
 struct SharedStore {
-    entries: Mutex<HashMap<Vec<u8>, Entry>>,
+    entries: Mutex<Dataset>,
     changed: Condvar,
     command_gate: Mutex<()>,
     snapshot_path: Option<PathBuf>,
@@ -80,7 +101,7 @@ struct SharedStore {
     aof_rewrite: aof::Rewrite,
     auth: auth::Settings,
     rdb: rdb::Persistence,
-    replicas: Mutex<Vec<SyncSender<Vec<u8>>>>,
+    replicas: Mutex<Vec<SyncSender<Arc<[u8]>>>>,
     read_only: bool,
     watched_keys: Mutex<HashMap<Vec<u8>, WatchRegistration>>,
     pending_keys: Mutex<HashSet<Vec<u8>>>,
@@ -88,7 +109,9 @@ struct SharedStore {
     eviction: eviction::Eviction,
     expiry: expiry::Expiry,
     latency: latency::Monitor,
+    slowlog: slowlog::SlowLog,
     clients: Arc<clients::Limits>,
+    client_registry: clients::Registry,
     pubsub: pubsub::Hub,
     cluster: Option<cluster::Cluster>,
 }
@@ -200,15 +223,29 @@ fn connection_closed(probe: Option<&clients::DisconnectProbe>) -> bool {
     probe.is_some_and(clients::DisconnectProbe::disconnected)
 }
 
+fn client_killed(probe: Option<&clients::DisconnectProbe>) -> bool {
+    probe.is_some_and(clients::DisconnectProbe::killed)
+}
+
+/// The reply a waiting command produces when it stops without data: its
+/// normal timeout reply, or the Redis error requested by CLIENT UNBLOCK ERROR.
+pub(crate) fn blocking_timeout_reply(probe: Option<&clients::DisconnectProbe>) -> Vec<u8> {
+    if probe.is_some_and(clients::DisconnectProbe::unblocked_with_error) {
+        b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n".to_vec()
+    } else {
+        b"*-1\r\n".to_vec()
+    }
+}
+
 // Keep the dataset lock in the Condvar wait, but wake often enough to detect
 // a disconnected blocking client even when no key changes. No monitor thread
 // or queued waiter survives the connection.
 fn wait_for_change<'a>(
     store: &Store,
-    entries: MutexGuard<'a, HashMap<Vec<u8>, Entry>>,
+    entries: MutexGuard<'a, Dataset>,
     deadline: Option<Instant>,
     probe: Option<&clients::DisconnectProbe>,
-) -> Option<MutexGuard<'a, HashMap<Vec<u8>, Entry>>> {
+) -> Option<MutexGuard<'a, Dataset>> {
     if connection_closed(probe) {
         return None;
     }
@@ -229,6 +266,11 @@ fn wait_for_change<'a>(
         Some(duration) => store.changed.wait_timeout(entries, duration).unwrap().0,
         None => store.changed.wait(entries).unwrap(),
     };
+    // CLIENT UNBLOCK sets the mode and notifies; a notification that arrives
+    // before the wait is still observed by the bounded probe timeout.
+    if probe.is_some_and(clients::DisconnectProbe::unblocked) {
+        return None;
+    }
     (!connection_closed(probe)).then_some(entries)
 }
 
@@ -359,6 +401,13 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
         return response;
     }
     let importing = command[0].eq_ignore_ascii_case(b"__RERU_IMPORT");
+    if settings.policy == eviction::Policy::NoEviction
+        && command[0].eq_ignore_ascii_case(b"SET")
+        && command.len() >= 3
+    {
+        store.eviction.touch(command, store);
+        return cache::set(command, store, settings.maxmemory);
+    }
     if settings.policy.is_allkeys() && !importing {
         let response = execute_command(command, store, allow_blocking, None);
         record_write(store, command, &response);
@@ -386,11 +435,7 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
     let changed = store.staged_keys.lock().unwrap().take().unwrap();
     if overflow || failed {
         *store.entries.lock().unwrap() = before;
-        return if overflow {
-            b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
-        } else {
-            response
-        };
+        return if overflow { eviction::oom() } else { response };
     }
     for key in changed {
         if store.entries.lock().unwrap().contains_key(&key) {
@@ -439,17 +484,24 @@ fn save_and_publish(store: &Store) -> io::Result<()> {
                 &store.aof_state,
             )?;
         }
-        if store.snapshot_path.is_some() || !store.replicas.lock().unwrap().is_empty() {
+        if let Some(path) = &store.snapshot_path {
             let bytes = persistence::encode(&store.entries.lock().unwrap())?;
-            if let Some(path) = &store.snapshot_path {
-                persistence::save(path, &bytes)?;
+            persistence::save(path, &bytes)?;
+        }
+        let mut replicas = store.replicas.lock().unwrap();
+        if !replicas.is_empty() {
+            let bytes = persistence::encode_changes(&store.entries.lock().unwrap(), &changed_keys)
+                .and_then(|bytes| replication::encode(&bytes, Some(&changed_keys)));
+            match bytes {
+                Ok(bytes) => {
+                    let update: Arc<[u8]> = bytes.into();
+                    replicas.retain(|sender| sender.try_send(Arc::clone(&update)).is_ok());
+                }
+                Err(error) => {
+                    replicas.clear();
+                    return Err(error);
+                }
             }
-            let update = replication::encode(&bytes, Some(&changed_keys))?;
-            store
-                .replicas
-                .lock()
-                .unwrap()
-                .retain(|sender| sender.try_send(update.clone()).is_ok());
         }
         Ok(())
     })();
@@ -464,21 +516,34 @@ fn write_snapshot_frame(stream: &mut TcpStream, snapshot: &[u8]) -> io::Result<(
     stream.write_all(snapshot)
 }
 
-fn serve_replica(mut stream: TcpStream, store: &Store) -> io::Result<()> {
+fn serve_replica(
+    mut stream: TcpStream,
+    store: &Store,
+    client: &clients::Registration<'_>,
+) -> io::Result<()> {
     // Replica frames are written with a single write_all, so give the link a
     // generous timeout instead of the short client reply timeout.
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let (sender, receiver) = mpsc::sync_channel(8);
+    let (sender, receiver) = mpsc::sync_channel::<Arc<[u8]>>(8);
     let initial = {
         let _gate = store.command_gate.lock().unwrap();
+        if client.killed() {
+            return Ok(());
+        }
         let snapshot = persistence::encode(&store.entries.lock().unwrap())?;
         let bytes = replication::encode(&snapshot, None)?;
+        client.mark_replica();
         store.replicas.lock().unwrap().push(sender);
         bytes
     };
     write_snapshot_frame(&mut stream, &initial)?;
-    for snapshot in receiver {
-        write_snapshot_frame(&mut stream, &snapshot)?;
+    let probe = client.disconnect_probe()?;
+    while !client.killed() {
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(snapshot) => write_snapshot_frame(&mut stream, &snapshot)?,
+            Err(mpsc::RecvTimeoutError::Timeout) if !probe.disconnected() => continue,
+            Err(_) => break,
+        }
     }
     Ok(())
 }
@@ -504,6 +569,7 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
                 stream.set_write_timeout(None)?;
             }
             stream.write_all(b"*1\r\n$8\r\nREPLSYNC\r\n")?;
+            let mut synced = false;
             loop {
                 let mut length = [0; 8];
                 stream.read_exact(&mut length)?;
@@ -517,21 +583,38 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
                 let mut bytes = vec![0; size as usize];
                 stream.read_exact(&mut bytes)?;
                 let update = replication::decode(&bytes)?;
-                let entries = persistence::decode(update.snapshot)?;
                 let _gate = store.command_gate.lock().unwrap();
-                if let Some(path) = &store.snapshot_path {
-                    persistence::save(path, update.snapshot)?;
-                }
-                if update.full_sync {
-                    for item in store.watched_keys.lock().unwrap().values_mut() {
-                        item.revision = item.revision.wrapping_add(1);
+                match update {
+                    replication::Update::Full { entries, snapshot } if !synced => {
+                        if let Some(path) = &store.snapshot_path {
+                            persistence::save(path, snapshot)?;
+                        }
+                        store.entries.lock().unwrap().replace(entries);
+                        for item in store.watched_keys.lock().unwrap().values_mut() {
+                            item.revision = item.revision.wrapping_add(1);
+                        }
+                        synced = true;
                     }
-                } else {
-                    for key in &update.changed_keys {
-                        invalidate_watch(&store, key);
+                    replication::Update::Delta {
+                        changed_keys,
+                        entries,
+                    } if synced => {
+                        store.entries.lock().unwrap().apply_delta(
+                            &changed_keys,
+                            entries,
+                            store.snapshot_path.as_deref(),
+                        )?;
+                        for key in &changed_keys {
+                            invalidate_watch(&store, key);
+                        }
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected ReRu replication frame",
+                        ));
                     }
                 }
-                *store.entries.lock().unwrap() = entries;
                 store.changed.notify_all();
             }
         })();
@@ -542,7 +625,7 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
     }
 }
 
-fn remove_expired(store: &mut HashMap<Vec<u8>, Entry>, key: &[u8]) {
+fn remove_expired(store: &mut Dataset, key: &[u8]) {
     if store.get(key).is_some_and(|entry| {
         entry
             .expires_at
@@ -586,7 +669,7 @@ fn list_range(items: &VecDeque<Vec<u8>>, start: i64, stop: i64) -> Vec<u8> {
 }
 
 fn try_blocking_pop(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     keys: &[Vec<u8>],
     store: &Store,
     from_right: bool,
@@ -712,7 +795,7 @@ fn parse_multi_pop(command: &[Vec<u8>], blocking: bool) -> Result<MultiPopOption
 }
 
 fn try_multi_pop(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     options: &MultiPopOptions<'_>,
     store: &Store,
     recheck: bool,
@@ -840,7 +923,7 @@ fn parse_zpop(command: &[Vec<u8>]) -> Result<ZPopOptions<'_>, Vec<u8>> {
 }
 
 fn try_zpop(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     options: &ZPopOptions<'_>,
     store: &Store,
     recheck: bool,
@@ -936,6 +1019,9 @@ fn zpop_command(
             return b"*-1\r\n".to_vec();
         }
         let gate = (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
+        if client_killed(probe) {
+            return b"*-1\r\n".to_vec();
+        }
         let mut entries = store.entries.lock().unwrap();
         if let Some(response) = try_zpop(&mut entries, &options, store, recheck) {
             return response;
@@ -946,7 +1032,7 @@ fn zpop_command(
         drop(gate);
         entries = match wait_for_change(store, entries, options.deadline, probe) {
             Some(entries) => entries,
-            None => return b"*-1\r\n".to_vec(),
+            None => return blocking_timeout_reply(probe),
         };
         drop(entries);
         recheck = true;
@@ -993,6 +1079,9 @@ fn blocking_move(
             return b"*-1\r\n".to_vec();
         }
         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+        if client_killed(probe) {
+            return b"*-1\r\n".to_vec();
+        }
         let mut entries = store.entries.lock().unwrap();
         remove_expired(&mut entries, &command[1]);
         let available = match entries.get(&command[1]).map(|entry| &entry.value) {
@@ -1017,7 +1106,7 @@ fn blocking_move(
         drop(gate);
         entries = match wait_for_change(store, entries, deadline, probe) {
             Some(entries) => entries,
-            None => return b"*-1\r\n".to_vec(),
+            None => return blocking_timeout_reply(probe),
         };
         recheck = true;
         drop(entries);
@@ -1077,7 +1166,7 @@ fn parse_xread(command: &[Vec<u8>]) -> Result<XReadOptions<'_>, Vec<u8>> {
 }
 
 fn try_xread(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     keys: &[Vec<u8>],
     ids: &[streams::StreamId],
     count: usize,
@@ -1122,7 +1211,7 @@ fn try_xread(
 }
 
 fn xread_ids(
-    entries: &mut HashMap<Vec<u8>, Entry>,
+    entries: &mut Dataset,
     keys: &[Vec<u8>],
     raw_ids: &[Vec<u8>],
 ) -> Result<Vec<streams::StreamId>, Vec<u8>> {
@@ -1177,6 +1266,9 @@ fn execute_command(
     }
     if command[0].eq_ignore_ascii_case(b"LATENCY") {
         return store.latency.execute(command);
+    }
+    if command[0].eq_ignore_ascii_case(b"SLOWLOG") {
+        return store.slowlog.execute(command);
     }
     if let Some(response) = stream_groups::execute(command, store) {
         return response;
@@ -1468,6 +1560,9 @@ fn execute_command(
                             break b"*-1\r\n".to_vec();
                         }
                         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                        if client_killed(probe) {
+                            break b"*-1\r\n".to_vec();
+                        }
                         let mut entries = store.entries.lock().unwrap();
                         if let Some(response) = try_blocking_pop(
                             &mut entries,
@@ -1484,7 +1579,7 @@ fn execute_command(
                         drop(gate);
                         entries = match wait_for_change(store, entries, deadline, probe) {
                             Some(entries) => entries,
-                            None => break b"*-1\r\n".to_vec(),
+                            None => break blocking_timeout_reply(probe),
                         };
                         recheck = true;
                         drop(entries);
@@ -1510,6 +1605,9 @@ fn execute_command(
                     }
                     let gate =
                         (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
+                    if client_killed(probe) {
+                        break b"*-1\r\n".to_vec();
+                    }
                     let mut entries = store.entries.lock().unwrap();
                     if let Some(response) = try_multi_pop(&mut entries, &options, store, recheck) {
                         break response;
@@ -1520,7 +1618,7 @@ fn execute_command(
                     drop(gate);
                     entries = match wait_for_change(store, entries, options.deadline, probe) {
                         Some(entries) => entries,
-                        None => break b"*-1\r\n".to_vec(),
+                        None => break blocking_timeout_reply(probe),
                     };
                     recheck = true;
                     drop(entries);
@@ -1735,14 +1833,14 @@ fn execute_command(
                                 Some(duration) if duration.is_zero() => {
                                     entries = match wait_for_change(store, entries, None, probe) {
                                         Some(entries) => entries,
-                                        None => break b"*-1\r\n".to_vec(),
+                                        None => break blocking_timeout_reply(probe),
                                     }
                                 }
                                 Some(_) => {
                                     entries = match wait_for_change(store, entries, deadline, probe)
                                     {
                                         Some(entries) => entries,
-                                        None => break b"*-1\r\n".to_vec(),
+                                        None => break blocking_timeout_reply(probe),
                                     };
                                 }
                             }
@@ -1784,6 +1882,8 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
     let name = &command[0];
     let valid = if let Some(valid) = latency::Monitor::valid_arity(command) {
         valid
+    } else if let Some(valid) = slowlog::SlowLog::valid_arity(command) {
+        valid
     } else if let Some(valid) = connection::valid_arity(command) {
         valid
     } else if let Some(valid) = command_table::valid_arity(command) {
@@ -1809,15 +1909,10 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
     if valid {
         Ok(())
     } else {
-        let lower = if name.eq_ignore_ascii_case(b"CLIENT")
-            && command
-                .get(1)
-                .is_some_and(|sub| sub.eq_ignore_ascii_case(b"REPLY"))
-        {
-            "client|reply".to_string()
-        } else {
-            String::from_utf8_lossy(name).to_ascii_lowercase()
-        };
+        let lower = connection::client_subcommand_name(command).map_or_else(
+            || String::from_utf8_lossy(name).to_ascii_lowercase(),
+            str::to_owned,
+        );
         Err(protocol::error(&format!(
             "wrong number of arguments for '{lower}' command"
         )))
@@ -1826,35 +1921,42 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
 
 fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
     let mut session = connection::Session::new(&stream)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let client = session.register(&store, &stream)?;
+    let mut reader = BufReader::new(client.reader()?);
     stream.set_write_timeout(Some(Duration::from_millis(20)))?;
     let subscription = store
         .pubsub
-        .connect(Arc::new(Mutex::new(stream.try_clone()?)));
+        .connect(session.id(), Arc::new(Mutex::new(stream.try_clone()?)));
     let mut transaction: Option<Vec<Vec<Vec<u8>>>> = None;
     let mut transaction_error = false;
     let mut asking = false;
     let mut authenticated = !store.auth.required();
     let mut watches = ClientWatches::new(Arc::clone(&store));
-    loop {
+    while !client.killed() {
         let command = match protocol::read_command(&mut reader) {
             Ok(Some(command)) => command,
             Ok(None) => break,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if client.killed() => break,
             Err(error) => {
                 let reason = protocol::error_reason(&error);
                 let _ = subscription.write(format!("-ERR Protocol error: {reason}\r\n").as_bytes());
                 break;
             }
         };
+        if client.killed() {
+            break;
+        }
         if command.is_empty() {
             continue;
         }
+        client.record_command(command_table::activity_name(&command));
         let replies_were_off = session.replies_off();
         let reply_enabled = session.begin_command();
         let is_reply_action = connection::Session::is_reply_action(&command);
         let allow_asking = asking;
+        let starts_transaction = command[0].eq_ignore_ascii_case(b"MULTI");
         let ends_transaction =
             command[0].eq_ignore_ascii_case(b"EXEC") || command[0].eq_ignore_ascii_case(b"DISCARD");
         if !command[0].eq_ignore_ascii_case(b"ASKING")
@@ -1884,12 +1986,16 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 continue;
             }
             let _gate = store.command_gate.lock().unwrap();
+            if client.killed() {
+                break;
+            }
             transaction = None;
+            client.set_queued(None);
             transaction_error = false;
             asking = false;
             watches.clear();
             subscription.reset();
-            session.reset();
+            session.reset(&client);
             authenticated = !store.auth.required();
             if reply_enabled || replies_were_off {
                 subscription.write(b"+RESET\r\n")?;
@@ -1903,7 +2009,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 ))?;
                 continue;
             }
-            return serve_replica(stream, &store);
+            return serve_replica(stream, &store, &client);
         }
         if command[0].eq_ignore_ascii_case(b"QUIT") {
             // QUIT has arity -1 in Redis: extra arguments are ignored.
@@ -1914,6 +2020,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         }
         if pubsub::is_subscription_command(&command) && transaction.is_none() {
             let _gate = store.command_gate.lock().unwrap();
+            if client.killed() {
+                break;
+            }
             subscription.change(&command)?;
             continue;
         }
@@ -1933,15 +2042,10 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     subscription.write(&reply)?;
                 }
             } else {
-                let name = if command[0].eq_ignore_ascii_case(b"CLIENT")
-                    && command
-                        .get(1)
-                        .is_some_and(|sub| sub.eq_ignore_ascii_case(b"REPLY"))
-                {
-                    "client|reply".to_string()
-                } else {
-                    String::from_utf8_lossy(&command[0]).to_ascii_lowercase()
-                };
+                let name = connection::client_subcommand_name(&command).map_or_else(
+                    || String::from_utf8_lossy(&command[0]).to_ascii_lowercase(),
+                    str::to_owned,
+                );
                 let reason = format!(
                     "Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
                 );
@@ -1974,6 +2078,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             None
         } else {
             store.latency.start(&command)
+        };
+        let slowlog_started = if queued_only {
+            None
+        } else {
+            store.slowlog.start(&command)
         };
         let mut replied_early = false;
         let mut transaction_reply = false;
@@ -2010,6 +2119,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 protocol::error("WATCH inside MULTI is not allowed")
             } else {
                 let _gate = store.command_gate.lock().unwrap();
+                if client.killed() {
+                    break;
+                }
                 watches.watch(&command[1..]);
                 b"+OK\r\n".to_vec()
             }
@@ -2055,6 +2167,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     b"-EXECABORT Transaction discarded because of previous errors.\r\n".to_vec()
                 } else {
                     let _gate = store.command_gate.lock().unwrap();
+                    if client.killed() {
+                        break;
+                    }
                     let route_error = store.cluster.as_ref().and_then(|cluster| {
                         cluster.route_commands(
                             queued.iter().map(Vec::as_slice),
@@ -2103,9 +2218,12 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                                     reply.extend(protocol::bulk(payload));
                                     reply
                                 }
-                            } else if let Some(response) =
-                                session.execute(&queued_command, &store, &mut authenticated)
-                            {
+                            } else if let Some(response) = session.execute(
+                                &queued_command,
+                                &store,
+                                &client,
+                                &mut authenticated,
+                            ) {
                                 response
                             } else {
                                 execute_checked(&queued_command, &store, false)
@@ -2148,7 +2266,10 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                         transaction_error = true;
                         error
                     } else {
-                        queued.push(command);
+                        // The slowlog record after dispatch still borrows the
+                        // command, and queued commands are not slowlogged.
+                        queued.push(command.clone());
+                        client.set_queued(Some(queued.len()));
                         b"+QUEUED\r\n".to_vec()
                     }
                 }
@@ -2158,7 +2279,8 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 }
             }
         } else if command[0].eq_ignore_ascii_case(b"XREADGROUP") {
-            let probe = clients::DisconnectProbe::new(&stream)?;
+            let probe = client.disconnect_probe()?;
+            let _blocking = client.begin_block();
             stream_groups::blocking_read(&command, &store, &probe)?
         } else if command[0].eq_ignore_ascii_case(b"BLPOP")
             || command[0].eq_ignore_ascii_case(b"BRPOP")
@@ -2170,7 +2292,8 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             || command[0].eq_ignore_ascii_case(b"BZPOPMAX")
             || command[0].eq_ignore_ascii_case(b"XREAD")
         {
-            let probe = clients::DisconnectProbe::new(&stream)?;
+            let probe = client.disconnect_probe()?;
+            let _blocking = client.begin_block();
             let mut response = execute_command(&command, &store, true, Some(&probe));
             record_write(&store, &command, &response);
             if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
@@ -2182,8 +2305,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             response
         } else {
             let _gate = store.command_gate.lock().unwrap();
+            if client.killed() {
+                break;
+            }
             let mut response = session
-                .execute(&command, &store, &mut authenticated)
+                .execute(&command, &store, &client, &mut authenticated)
                 .unwrap_or_else(|| {
                     if let Some(error) = store.cluster.as_ref().and_then(|cluster| {
                         cluster.route(&command, &store.entries.lock().unwrap(), allow_asking)
@@ -2203,7 +2329,18 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         if ends_transaction {
             asking = false;
         }
+        if starts_transaction || ends_transaction {
+            client.set_queued(transaction.as_ref().map(Vec::len));
+        }
         store.latency.record(latency_started);
+        if store.slowlog.over_threshold(slowlog_started) {
+            store.slowlog.record(
+                slowlog_started,
+                &command,
+                session.peer().to_string().as_bytes(),
+                client.name().as_bytes(),
+            );
+        }
         if !replied_early
             && !response.is_empty()
             && (transaction_reply || session.reply_for(is_reply_action, reply_enabled))
@@ -2370,7 +2507,7 @@ fn main() -> io::Result<()> {
         HashMap::new()
     };
     let store: Store = Arc::new(SharedStore {
-        entries: Mutex::new(entries),
+        entries: Mutex::new(entries.into()),
         changed: Condvar::new(),
         command_gate: Mutex::new(()),
         snapshot_path,
@@ -2384,8 +2521,10 @@ fn main() -> io::Result<()> {
         eviction: eviction::Eviction::new(maxmemory, maxmemory_policy),
         expiry: expiry::Expiry::default(),
         latency: latency::Monitor::default(),
+        slowlog: slowlog::SlowLog::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
         aof_state: aof::State::default(),
+        client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),
         auth: auth::Settings::new(requirepass),
         pubsub: pubsub::Hub::default(),

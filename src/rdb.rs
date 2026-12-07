@@ -772,7 +772,7 @@ fn save(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         return protocol::error("Background save already in progress");
     }
     // Clone while the command gate is held, so the worker saves one coherent point in time.
-    let entries = store.entries.lock().unwrap().clone();
+    let entries = store.entries.lock().unwrap().snapshot();
     if entries
         .values()
         .any(|entry| matches!(&entry.value, Value::Hash(hash) if !hash.deadlines().is_empty()))

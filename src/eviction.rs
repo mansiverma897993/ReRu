@@ -146,7 +146,7 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             .any(|section| section.eq_ignore_ascii_case(name))
     };
     let mut report = String::new();
-    // Redis emits clients, memory, persistence, then stats.
+    // Redis emits clients, memory, persistence, stats, then keyspace.
     if wanted(b"clients") {
         report.push_str(&store.clients.info());
     }
@@ -181,7 +181,65 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         ));
         report.push_str(&store.clients.stats());
     }
+    if wanted(b"keyspace") {
+        let now = Instant::now();
+        let summary = {
+            let entries = store.entries.lock().unwrap();
+            keyspace_summary(&entries, now)
+        };
+        if !report.is_empty() && !report.ends_with("\r\n\r\n") {
+            report.push_str("\r\n");
+        }
+        report.push_str("# Keyspace\r\n");
+        if summary.keys > 0 {
+            report.push_str(&format!(
+                "db0:keys={},expires={},avg_ttl={},subexpiry={}\r\n",
+                summary.keys, summary.expires, summary.avg_ttl, summary.subexpiry
+            ));
+        }
+    }
     protocol::bulk(report.as_bytes())
+}
+
+struct KeyspaceSummary {
+    keys: usize,
+    expires: usize,
+    avg_ttl: u64,
+    subexpiry: usize,
+}
+
+fn keyspace_summary(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> KeyspaceSummary {
+    let mut keys = 0usize;
+    let mut expires = 0usize;
+    let mut ttl_sum_ms = 0u128;
+    let mut subexpiry = 0usize;
+    for entry in entries.values() {
+        if !entry.is_live_at(now) {
+            continue;
+        }
+        keys += 1;
+        if let Some(deadline) = entry.expires_at {
+            expires += 1;
+            ttl_sum_ms = ttl_sum_ms.saturating_add(deadline.remaining_ms_at(now));
+        }
+        if matches!(&entry.value, Value::Hash(hash) if hash.has_live_deadlines(now)) {
+            subexpiry += 1;
+        }
+    }
+    // Unlike Redis's sampled EWMA updated during activeExpireCycle, ReRu
+    // scans the live entries once under the dataset lock and reports the exact
+    // mean remaining key-level TTL in milliseconds (0 when no keys expire).
+    let avg_ttl = if expires == 0 {
+        0
+    } else {
+        (ttl_sum_ms / (expires as u128)).min(u128::from(u64::MAX)) as u64
+    };
+    KeyspaceSummary {
+        keys,
+        expires,
+        avg_ttl,
+        subexpiry,
+    }
 }
 
 pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
@@ -221,6 +279,14 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 b"latency-monitor-threshold".as_slice(),
                 store.latency.threshold_ms().to_string(),
             ),
+            (
+                b"slowlog-max-len".as_slice(),
+                store.slowlog.max_len().to_string(),
+            ),
+            (
+                b"slowlog-log-slower-than".as_slice(),
+                store.slowlog.threshold_us().to_string(),
+            ),
         ] {
             if command[2..]
                 .iter()
@@ -257,6 +323,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let mut updated = settings;
     let mut maxclients = store.clients.maximum();
     let mut latency_threshold_ms = store.latency.threshold_ms();
+    let mut slowlog_threshold_us = store.slowlog.threshold_us();
+    let mut slowlog_max_len = store.slowlog.max_len();
     for pair in command[2..].as_chunks::<2>().0 {
         let value = match std::str::from_utf8(&pair[1]) {
             Ok(value) => value,
@@ -282,6 +350,16 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 Ok(value) => value,
                 Err(_) => return protocol::error("Invalid latency-monitor-threshold value"),
             };
+        } else if pair[0].eq_ignore_ascii_case(b"slowlog-log-slower-than") {
+            slowlog_threshold_us = match value.parse::<i64>() {
+                Ok(value) => value,
+                Err(_) => return protocol::error("Invalid slowlog-log-slower-than value"),
+            };
+        } else if pair[0].eq_ignore_ascii_case(b"slowlog-max-len") {
+            slowlog_max_len = match value.parse::<usize>() {
+                Ok(value) => value,
+                Err(_) => return protocol::error("Invalid slowlog-max-len value"),
+            };
         } else {
             return protocol::error("Unsupported CONFIG parameter");
         }
@@ -289,6 +367,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     store.eviction.update(updated, store);
     store.clients.set_maximum(maxclients);
     store.latency.set_threshold_ms(latency_threshold_ms);
+    store.slowlog.set_threshold_us(slowlog_threshold_us);
+    store.slowlog.set_max_len(slowlog_max_len);
     b"+OK\r\n".to_vec()
 }
 
@@ -381,7 +461,10 @@ impl Eviction {
             command[1..].iter().collect()
         } else if name.eq_ignore_ascii_case(b"MSET") || name.eq_ignore_ascii_case(b"MSETNX") {
             command[1..].iter().step_by(2).collect()
-        } else if name.eq_ignore_ascii_case(b"SINTERCARD") {
+        } else if [b"SINTERCARD".as_slice(), b"SUNIONCARD", b"SDIFFCARD"]
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        {
             let count = std::str::from_utf8(&command[1])
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
@@ -465,8 +548,9 @@ impl Eviction {
             || name.eq_ignore_ascii_case(b"FLUSHDB")
             || name.eq_ignore_ascii_case(b"FLUSHALL")
             || name.eq_ignore_ascii_case(b"CONFIG")
-            // OBJECT looks keys up without touching LRU or LFU state.
+            // OBJECT and MEMORY look keys up without touching LRU or LFU state.
             || name.eq_ignore_ascii_case(b"OBJECT")
+            || name.eq_ignore_ascii_case(b"MEMORY")
         {
             Vec::new()
         } else {
@@ -535,9 +619,7 @@ impl Eviction {
                     Policy::VolatileTtl => entry
                         .expires_at
                         .unwrap()
-                        .at
-                        .saturating_duration_since(now)
-                        .as_millis()
+                        .remaining_ms_at(now)
                         .min(u128::from(u64::MAX))
                         as u64,
                     Policy::NoEviction => unreachable!(),
@@ -575,7 +657,7 @@ impl Eviction {
     }
 }
 
-fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
+pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
     let content = match &entry.value {
         Value::String(bytes) => bytes.len(),
         Value::List(items) => items.iter().map(|item| item.len() + 16).sum(),
@@ -606,14 +688,25 @@ fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
             .sum(),
         Value::VectorSet(set) => set.estimated_bytes(),
     };
+    entry_bytes_with_content(key, content)
+}
+
+pub(crate) fn entry_bytes_with_content(key: &[u8], content: usize) -> usize {
     key.len().saturating_add(64).saturating_add(content)
 }
 
+pub(crate) fn oom() -> Vec<u8> {
+    b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
+}
+
 pub fn dataset_bytes(entries: &HashMap<Vec<u8>, Entry>) -> usize {
-    let now = Instant::now();
+    dataset_bytes_at(entries, Instant::now())
+}
+
+pub(crate) fn dataset_bytes_at(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> usize {
     entries
         .iter()
-        .filter(|(_, entry)| entry.expires_at.is_none_or(|at| at.at > now))
+        .filter(|(_, entry)| entry.expires_at.is_none_or(|at| at.is_live_at(now)))
         .fold(0usize, |sum, (key, entry)| {
             sum.saturating_add(entry_bytes(key, entry))
         })

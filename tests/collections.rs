@@ -16,6 +16,81 @@ fn wrong_type() -> Reply {
 }
 
 #[test]
+fn hgetdel_returns_binary_fields_in_order_and_removes_the_last_field() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"HSET", b"h", b"a\0", b"one\0", b"b", b"two"]),
+        integer(2)
+    );
+    assert_eq!(watcher.call(&[b"WATCH", b"h"]), ok());
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"FIELDS", b"2", b"a\0"]),
+        Reply::Error(b"ERR The `numfields` parameter must match the number of arguments".to_vec())
+    );
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"fields", b"3", b"a\0", b"a\0", b"missing"]),
+        array(vec![bulk(b"one\0"), Reply::Bulk(None), Reply::Bulk(None)])
+    );
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"HLEN", b"h"]), queued());
+    assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"FIELDS", b"1", b"b"]),
+        array(vec![bulk(b"two")])
+    );
+    assert_eq!(c.call(&[b"EXISTS", b"h"]), integer(0));
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"FIELDS", b"1", b"b"]),
+        array(vec![Reply::Bulk(None)])
+    );
+    assert_eq!(c.call(&[b"SET", b"h", b"string"]), ok());
+    assert_eq!(
+        c.call(&[b"HGETDEL", b"h", b"BAD", b"0", b"a"]),
+        wrong_type()
+    );
+}
+
+#[test]
+fn set_union_and_difference_cardinality_support_limits_and_validate_all_keys() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"SADD", b"a", b"1\0", b"2", b"3"]), integer(3));
+    assert_eq!(c.call(&[b"SADD", b"b", b"3", b"4"]), integer(2));
+    assert_eq!(c.call(&[b"SET", b"string", b"x"]), ok());
+    for (name, count) in [(b"SUNIONCARD".as_slice(), 4), (b"SDIFFCARD", 2)] {
+        assert_eq!(c.call(&[name, b"2", b"a", b"b"]), integer(count));
+        assert_eq!(
+            c.call(&[name, b"2", b"a", b"b", b"LIMIT", b"0"]),
+            integer(count)
+        );
+        assert_eq!(
+            c.call(&[name, b"2", b"a", b"b", b"LIMIT", b"3", b"limit", b"1"]),
+            integer(1)
+        );
+        assert_eq!(
+            c.call(&[name, b"2", b"a", b"string", b"LIMIT", b"1"]),
+            wrong_type()
+        );
+        assert_eq!(
+            c.call(&[name, b"3", b"a", b"b"]),
+            Reply::Error(b"ERR Number of keys can't be greater than number of args".to_vec())
+        );
+        assert_eq!(
+            c.call(&[name, b"1", b"a", b"LIMIT", b"-1"]),
+            Reply::Error(b"ERR LIMIT can't be negative".to_vec())
+        );
+    }
+    assert_eq!(c.call(&[b"SDIFFCARD", b"2", b"missing", b"a"]), integer(0));
+    assert_eq!(c.call(&[b"SUNIONCARD", b"2", b"missing", b"a"]), integer(3));
+    assert_eq!(
+        c.call(&[b"SUNIONCARD", b"1", b"a", b"APPROX"]),
+        Reply::Error(b"ERR SUNIONCARD APPROX is not supported".to_vec())
+    );
+}
+
+#[test]
 fn hash_field_expiry_reports_per_field_results_and_errors() {
     let server = common::Server::start();
     let mut c = Client::new(&server);
@@ -1229,25 +1304,29 @@ fn hash_expiry_deadline_range_and_ttl_rounding() {
         Reply::Array(Some(ref rows)) if matches!(rows[0], Reply::Integer(ttl) if ttl > 50_000)
     ));
 
-    // HTTL rounds the remaining time up to the next second.
-    for (millis, seconds) in [
-        ("100", 1),
-        ("999", 1),
-        ("1000", 1),
-        ("1001", 2),
-        ("1499", 2),
-        ("2001", 3),
-        ("2500", 3),
-        ("9999", 10),
-    ] {
+    // Bracket HTTL with observed millisecond TTLs. Scheduling can advance
+    // the deadline past a whole-second boundary between requests.
+    let ttl = |c: &mut Client, command: &[u8]| {
+        let Reply::Array(Some(rows)) = c.call(&[command, b"h", b"FIELDS", b"1", b"f"]) else {
+            panic!("expected one TTL result");
+        };
+        let [Reply::Integer(value)] = rows.as_slice() else {
+            panic!("expected integer TTL: {rows:?}");
+        };
+        u64::try_from(*value).expect("field should still have a live TTL")
+    };
+    for millis in ["999", "1000", "1001", "1499", "2001", "2500", "9999"] {
         assert_eq!(
             c.call(&[b"HPEXPIRE", b"h", millis.as_bytes(), b"FIELDS", b"1", b"f"]),
             array(vec![integer(1)])
         );
-        assert_eq!(
-            c.call(&[b"HTTL", b"h", b"FIELDS", b"1", b"f"]),
-            array(vec![integer(seconds)]),
-            "{millis}"
+        let before = ttl(&mut c, b"HPTTL");
+        let seconds = ttl(&mut c, b"HTTL");
+        let after = ttl(&mut c, b"HPTTL");
+        // HPTTL truncates sub-millisecond time. Include it in the upper bound.
+        assert!(
+            (after.div_ceil(1000)..=(before + 1).div_ceil(1000)).contains(&seconds),
+            "HTTL {seconds} with HPTTL readings {before} and {after} for {millis} ms"
         );
     }
 }

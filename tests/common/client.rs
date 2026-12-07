@@ -36,14 +36,34 @@ impl Client {
     }
 
     pub fn call(&mut self, args: &[&[u8]]) -> Reply {
-        let mut command = format!("*{}\r\n", args.len()).into_bytes();
-        for arg in args {
-            command.extend(format!("${}\r\n", arg.len()).as_bytes());
-            command.extend(*arg);
-            command.extend(b"\r\n");
-        }
-        write_all_retry(self.0.get_mut(), &command);
+        self.send(args);
         self.read()
+    }
+
+    pub fn send(&mut self, args: &[&[u8]]) {
+        self.send_pipeline(&[args]);
+    }
+
+    pub fn send_pipeline(&mut self, commands: &[&[&[u8]]]) {
+        let mut request = Vec::new();
+        for args in commands {
+            request.extend(format!("*{}\r\n", args.len()).as_bytes());
+            for arg in *args {
+                request.extend(format!("${}\r\n", arg.len()).as_bytes());
+                request.extend(*arg);
+                request.extend(b"\r\n");
+            }
+        }
+        write_all_retry(self.0.get_mut(), &request);
+    }
+
+    #[allow(dead_code)]
+    pub fn assert_closed(&mut self) {
+        match self.0.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected connection to close, got {result:?}"),
+        }
     }
 
     #[allow(dead_code)]

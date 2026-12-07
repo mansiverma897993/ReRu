@@ -19,6 +19,13 @@ ReRu is a single binary with a deliberately small runtime:
   (`SharedStore::changed`) instead of an async reactor. While waiting, a bounded
   socket peek checks for disconnects without consuming request bytes or adding
   monitor threads.
+- **One registry of live sockets.** `CLIENT KILL` marks matching connections
+  for cancellation and shuts down their sockets. Blocked commands check the
+  mark after acquiring the command gate. A matching caller shuts down through
+  normal connection cleanup after sending its reply. Windows uses a short read
+  timeout to check cancellation even if socket shutdown leaves a read pending.
+  `CLIENT LIST` copies handles out of the registry before taking metadata
+  snapshots and formatting the reply. The socket write holds no registry lock.
 
 The tradeoff is intentional: the code stays readable at the cost of one OS
 thread per connection. See [Project status](../README.md#project-status).
@@ -52,6 +59,16 @@ struct Entry {
 Keys are binary-safe `Vec<u8>`. Expiry uses monotonic `Instant`, not wall-clock
 time, so clock changes do not extend or shorten a TTL.
 
+`Dataset` wraps the hash map with an ordered SCAN index. Key membership changes
+update both under the dataset mutex. Each key has a stable nonzero `u64` token
+for its lifetime. A cursor resumes after that token, even if its key was
+deleted. Tokens are spread across the cursor range so new keys do not all extend
+the end of an active scan. Hash map growth or shrinkage leaves tokens intact.
+Each page seeks into the ordered index and examines bounded candidates, with
+no per-connection scan state. The index uses O(number of keys) extra metadata
+and keeps one shared copy of each key name. Snapshot loads build the index, and
+replica replacement preserves tokens for keys present in both datasets.
+
 `SharedStore` also holds the persistence paths, the replica senders, watch
 registrations, eviction state, expiry index, client limits, AOF rewrite state,
 authentication settings, and the pub/sub hub.
@@ -79,6 +96,7 @@ authentication settings, and the pub/sub hub.
 | `geo.rs` | Geohash encoding, distance, radius and box search |
 | `hyperloglog.rs` | HYLL interchange and approximate counting |
 | `keyspace.rs` | `DEL`, `EXISTS`, `SCAN`, `RENAME`, `COPY`, expiry inspection |
+| `dataset.rs` | Dataset membership and ordered SCAN index |
 | `expiry.rs` | Deadline index and the background expiry thread |
 | `eviction.rs` | Logical memory estimate and the ten eviction policies |
 | `clients.rs` | Connection limit permits, counters and blocked-client disconnect probe |
@@ -120,8 +138,9 @@ target commits it before replying, and the source deletes only after `+OK`.
 - **AOF mode** appends the RESP transaction through `aof.rs`, then fsyncs
   according to the configured mode.
 - **RDB mode** does not write on every change; `SAVE` and `BGSAVE` call `rdb.rs`.
-- **Replication** broadcasts a snapshot frame on first connect, then one frame
-  per write, to every registered replica sender.
+- **Replication** sends a full snapshot on connect. Later frames carry the
+  values and deletions for modified keys, with one shared frame queued for all
+  replicas. Updates from a transaction apply under the command gate as a batch.
 
 AOF replay runs at startup before the listener serves traffic. Background AOF
 rewrite snapshots the dataset, records writes that arrive during the rewrite,
@@ -139,7 +158,9 @@ batches. Reads also prune expired hash fields and check key `expires_at` lazily.
 `eviction.rs` computes a logical dataset estimate and, when it exceeds
 `--maxmemory`, applies the configured policy. The estimate is not process RSS;
 allocator overhead and connection buffers are excluded. `noeviction` returns an
-error instead of deleting keys.
+error instead of deleting keys. Under `noeviction`, `SET` checks its projected
+growth before mutation. Growing writes still calculate the dataset estimate;
+same-size and shrinking `SET` updates skip that scan.
 
 ## Concurrency rules
 

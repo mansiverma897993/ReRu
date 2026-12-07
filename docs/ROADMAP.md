@@ -8,9 +8,9 @@ policies, and a partial `INFO` surface.
 
 Optional persistence is in place: ReRu snapshots, a single-file AOF with
 manual background rewrite, and a subset of Redis RDB. ReRu-to-ReRu
-replication and default-user authentication are tested. A static two-node
-Cluster slot-routing milestone is available; gossip, migration and failover
-remain pending. RESP2 only.
+replication and default-user authentication are tested. Two-node Cluster
+routing and manual slot migration are available; gossip and failover remain
+pending. RESP2 only.
 
 See the [compatibility status](COMPATIBILITY.md) for the command inventory and
 the known behavioral gaps.
@@ -25,9 +25,8 @@ from upstream documentation; the project does not translate Redis source.
 - Match RESP replies, errors, binary strings, expiry, and command edge cases.
 - Compare observable behavior against a real Redis server and keep regression
   tests for every command before marking it complete.
-- Track command-name presence separately from verified behavior and subsystem
-  coverage. The current 228/459 metadata entries (49.7%) do not establish
-  30–40% implementation of Redis.
+- Track command-name presence, verified behavior and subsystem coverage. See
+  the compatibility status for the current measured command inventory.
 - Keep the server usable after every small, tested commit.
 
 ## Work remaining
@@ -59,10 +58,10 @@ from upstream documentation; the project does not translate Redis source.
 - Explicit `--dir`/`--dbfilename` enables Redis RDB startup loading and manual
   SAVE/BGSAVE. The supported subset exchanges files with Redis 7.0.15;
   stream/legacy/new specialized encodings and automatic saves remain pending.
-- Replicas use full snapshot transfer on each write and resynchronize after a
-  disconnect. They do not support Redis PSYNC, offsets, or backlog recovery.
-  Custom replication frames carry changed-key metadata for replica `WATCH`;
-  a full resynchronization invalidates every active watch on that replica.
+- Replicas receive a full snapshot at connection time and changed-key batches
+  after that. A disconnect requires a full resync. Redis PSYNC, offsets, and
+  backlog recovery are pending. Changed-key batches invalidate affected watches;
+  a full resync invalidates all watches on the replica.
 - Only RESP array requests and RESP2 replies are supported.
 - Each client uses one operating-system thread, bounded by `--maxclients`
   (default 10000). The optional maxmemory ceiling uses estimated logical dataset size,

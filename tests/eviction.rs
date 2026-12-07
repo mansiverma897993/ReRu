@@ -32,6 +32,35 @@ fn noeviction_rejects_growth_without_changing_data_or_watches() {
 }
 
 #[test]
+fn noeviction_set_admission_preserves_value_and_ttl_and_allows_shrinkage() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    let value = vec![b'x'; 100];
+    let larger = vec![b'y'; 101];
+    assert_eq!(client.call(&[b"SET", b"a", &value, b"PX", b"60000"]), ok());
+    let expiry = client.call(&[b"PEXPIRETIME", b"a"]);
+    assert_eq!(
+        client.call(&[b"CONFIG", b"SET", b"maxmemory", b"100"]),
+        ok()
+    );
+    assert_eq!(watcher.call(&[b"WATCH", b"a"]), ok());
+    assert_eq!(
+        client.call(&[b"SET", b"a", &larger, b"GET"]),
+        Reply::Error(b"OOM command not allowed when used memory > 'maxmemory'.".to_vec())
+    );
+    assert_eq!(client.call(&[b"PEXPIRETIME", b"a"]), expiry);
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"GET", b"a"]), queued());
+    assert_eq!(watcher.call(&[b"EXEC"]), array(vec![bulk(&value)]));
+    assert_eq!(
+        client.call(&[b"SET", b"a", b"small", b"GET", b"KEEPTTL"]),
+        bulk(&value)
+    );
+    assert_eq!(client.call(&[b"PEXPIRETIME", b"a"]), expiry);
+}
+
+#[test]
 fn allkeys_lru_evicts_oldest_accessed_key() {
     let server = Server::start_with(&["--maxmemory", "330", "--maxmemory-policy", "allkeys-lru"]);
     let mut client = Client::new(&server);

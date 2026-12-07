@@ -7,24 +7,24 @@ tests; it does not certify complete compatibility with Redis.
 
 | Area | Commands | Current scope |
 | --- | --- | --- |
-| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT REPLY` | RESP2 handshake, optional inline authentication/name, database 0 selection, socket metadata, reply suppression and context reset |
+| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT KILL`, `CLIENT LIST`, `CLIENT REPLY`, `CLIENT UNBLOCK` | RESP2 handshake, optional inline authentication/name, database 0 selection, live connection listing, targeted disconnects, release of blocked clients by ID with the timeout or error reason, reply suppression and context reset |
 | Strings/cache | `SET`, `GET`, `INCR`, `GETEX`, `GETDEL`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`, `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS` | Binary values; SET NX/XX/GET/EX/PX/EXAT/PXAT/KEEPTTL; GETEX expiry/PERSIST; multi-key access, numeric arithmetic and byte ranges; longest common subsequence with LEN/IDX/MINMATCHLEN/WITHMATCHLEN |
 | Lists | `RPUSH`, `LPUSH`, `LPUSHX`, `RPUSHX`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LINSERT`, `LTRIM`, `LREM`, `LPOS`, `LPOP`, `RPOP`, `RPOPLPUSH`, `LMOVE`, `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `LMPOP`, `BLMPOP` | Multiple elements, negative indexes, edits, moves, position search, single/multi-key blocking pops and moves with timeout |
 | Streams | `XADD`, `XRANGE`, `XREVRANGE`, `XREAD`, `XLEN`, `XDEL`, `XTRIM`, `XGROUP CREATE`, `XGROUP SETID`, `XGROUP DESTROY`, `XGROUP CREATECONSUMER`, `XGROUP DELCONSUMER`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO GROUPS`, `XINFO CONSUMERS`, `XINFO STREAM`, `XSETID` | IDs, ranges, deletion, exact trimming, blocking reads, consumer groups, pending entries, acknowledgement, claiming and diagnostics; XADD NOMKSTREAM/MAXLEN/MINID. XRANGE with COUNT 0 or a negative count returns a null array for an existing stream and an empty array for a missing key; XREAD/XREADGROUP treat COUNT 0 or a negative count as unlimited |
-| Hashes | `HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX` | Binary fields/values, multiple field updates, missing-field nil replies, increments, cursor iteration, per-field expiry and conditional TTL changes; HSETEX/HGETEX/HEXPIRE accept options before or after FIELDS, field deadlines use Redis's 46-bit millisecond cap, HTTL rounds up, and HEXPIRETIME rounds the absolute second up |
-| Sets | `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SINTER`, `SINTERCARD`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SSCAN` | Binary members, deduplication, membership, cardinality, random selection, atomic moves, set algebra and cursor iteration; SINTERCARD LIMIT |
+| Hashes | `HSET`, `HMSET`, `HSETNX`, `HGET`, `HGETDEL`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX` | Binary fields/values, multiple field updates, missing-field nil replies, increments, cursor iteration, per-field expiry and conditional TTL changes; HSETEX/HGETEX/HEXPIRE accept options before or after FIELDS, field deadlines use Redis's 46-bit millisecond cap, HTTL rounds up, and HEXPIRETIME rounds the absolute second up |
+| Sets | `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SUNIONCARD`, `SINTER`, `SINTERCARD`, `SDIFF`, `SDIFFCARD`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SSCAN` | Binary members, deduplication, membership, cardinality, random selection, atomic moves, set algebra and cursor iteration; exact SINTERCARD/SUNIONCARD/SDIFFCARD with LIMIT |
 | Sorted sets | `ZADD`, `ZINCRBY`, `ZCARD`, `ZSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGESTORE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZCOUNT`, `ZLEXCOUNT`, `ZREM`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYLEX`, `ZMSCORE`, `ZSCAN`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZDIFF`, `ZDIFFSTORE`, `ZINTERCARD` | Score-ordered members, rank, score and lex ranges, ZADD NX/XX/GT/LT/CH/INCR, cursor iteration, range removal, ordered and multi-key blocking pops, weighted algebra and destination storing |
 | Vector sets | `VADD`, `VCARD`, `VDIM`, `VEMB`, `VREM`, `VSIM` | Bounded VALUES/FP32 inserts, Q8 or NOQUANT storage, binary members, exact `VSIM ... TRUTH` with COUNT and WITHSCORES |
 | Bitmaps | `SETBIT`, `GETBIT`, `BITCOUNT`, `BITOP`, `BITPOS`, `BITFIELD`, `BITFIELD_RO` | Bitmaps stored as strings, byte/bit count ranges, AND/OR/XOR/NOT; bitfield GET/SET/INCRBY, signed/unsigned widths, `#` offsets and WRAP/SAT/FAIL overflow modes |
 | HyperLogLog | `PFADD`, `PFCOUNT`, `PFMERGE` | Approximate distinct counts, multi-key unions, binary members, Redis dense/sparse interchange, cached cardinality |
 | Geospatial | `GEOADD`, `GEOPOS`, `GEOHASH`, `GEODIST`, `GEOSEARCH`, `GEOSEARCHSTORE` | Geo points use sorted-set scores; NX/XX/CH, positions and distances, radius/box search, sort/count, decorated results, and destination storing |
-| Keyspace | `TYPE`, `DEL`, `UNLINK`, `EXISTS`, `TOUCH`, `DBSIZE`, `KEYS`, `SCAN`, `RANDOMKEY`, `COPY`, `RENAME`, `RENAMENX`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `OBJECT ENCODING`, `OBJECT REFCOUNT`, `FLUSHDB`, `FLUSHALL` | Multiple keys, glob and type filtered scanning, rename/copy with TTL, relative/absolute expiry conditions with `EXPIRETIME` rounding half up and `PEXPIRETIME` exact for absolute deadlines, advisory encoding labels with Redis 8 thresholds, constant reference counts, whole-database flush |
+| Keyspace | `TYPE`, `DEL`, `UNLINK`, `EXISTS`, `TOUCH`, `DBSIZE`, `KEYS`, `SCAN`, `RANDOMKEY`, `COPY`, `RENAME`, `RENAMENX`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `OBJECT ENCODING`, `OBJECT REFCOUNT`, `MEMORY USAGE`, `FLUSHDB`, `FLUSHALL` | Multiple keys, glob and type filtered scanning, rename/copy with TTL, relative/absolute expiry conditions with `EXPIRETIME` rounding half up and `PEXPIRETIME` exact for absolute deadlines, advisory encoding labels with Redis 8 thresholds, constant reference counts, logical per-key memory estimates, whole-database flush |
 | Transactions | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Queuing, atomic execution relative to other commands, runtime errors, optimistic locking |
 | Pub/Sub | `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBSUB` | Binary channels/messages, glob patterns, RESP2 subscribed mode, CHANNELS/NUMSUB/NUMPAT; local process only. Each subscriber has its own output buffer and writer thread; frames are queued whole, a publish never waits for a slow reader or skips a live listener, and a subscriber is dropped only above 32 MiB of buffered output or after staying above 8 MiB for 60 seconds. `UNSUBSCRIBE`/`PUNSUBSCRIBE` without names replies in sorted order where Redis uses hash order |
 | Connection close | `QUIT` | Ignores extra arguments, replies OK, and closes the connection |
 | Authentication | `AUTH`, `ACL WHOAMI` | Startup-configured password for the default user, connection-local authentication and authenticated ReRu replication |
-| Configuration | `CONFIG GET`, `CONFIG SET`, [`CONFIG RESETSTAT`](https://redis.io/docs/latest/commands/config-resetstat/) | Runtime `maxmemory`, `maxmemory-policy`, `maxclients`, and `latency-monitor-threshold`; GET also reports AOF enabled/fsync mode and configured RDB dir/dbfilename; RESETSTAT clears counters exposed by INFO |
-| Observability | `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/) | Partial `memory`, `stats`, `clients`, and `persistence` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases; only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command |
+| Configuration | `CONFIG GET`, `CONFIG SET`, [`CONFIG RESETSTAT`](https://redis.io/docs/latest/commands/config-resetstat/) | Runtime `maxmemory`, `maxmemory-policy`, `maxclients`, `latency-monitor-threshold`, `slowlog-log-slower-than`, and `slowlog-max-len`; GET also reports AOF enabled/fsync mode and configured RDB dir/dbfilename; RESETSTAT clears counters exposed by INFO and leaves the slowlog intact |
+| Observability | `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/), [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), [`SLOWLOG LEN`](https://redis.io/docs/latest/commands/slowlog-len/), [`SLOWLOG RESET`](https://redis.io/docs/latest/commands/slowlog-reset/) | Partial `memory`, `stats`, `clients`, `persistence`, and `keyspace` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases (`INFO keyspace` reports `db0` with `keys`, `expires`, `avg_ttl`, and `subexpiry`); only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command. The slowlog records the newest commands first, keeps at most `slowlog-max-len` entries, treats a negative `slowlog-log-slower-than` as disabled, and truncates entries to 32 arguments and 128 bytes per argument; `SLOWLOG GET` defaults to 10 entries and accepts `-1` for all. Blocking commands are not added to the slowlog and queued commands are not logged individually |
 | Server time | `TIME` | Epoch seconds and microseconds as RESP2 bulk strings |
 | Persistence | `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, `RESTORE`, `BGREWRITEAOF` | Initial Redis RDB interoperability; supported values, key expiry, checksums, REPLACE/ABSTTL; manual single-file AOF compaction |
 | Command introspection | [`COMMAND`](https://redis.io/docs/latest/commands/command/), `COMMAND COUNT`, `COMMAND INFO` | Lists ReRu's implemented command metadata, counts entries, or looks up names |
@@ -44,9 +44,10 @@ entries, and `COMMAND COUNT` counts those entries. Redis documents
 [`COMMAND COUNT`](https://redis.io/docs/latest/commands/command-count/), and
 [`COMMAND INFO`](https://redis.io/docs/latest/commands/command-info/).
 
-Total: **237 Redis command metadata entries**, or **51.6% name presence**
-against 459 entries in the pinned Redis 8.10.2 metadata. This is neither a
-behavior pass rate nor a percentage of Redis completed. Run
+ReRu lists **248 commands and subcommands**. Of these, **242 match (52.7%)** the
+459 entries in the pinned Redis 8.10.2 command JSON inventory. The other six
+are vector commands absent from that inventory. This measures command names.
+Run
 `powershell -File scripts/command_coverage.ps1 -RedisSource PATH_TO_REDIS_8_10_2`
 from the repository root to reproduce the count. Many options and error cases
 within those entries remain unsupported.
@@ -107,7 +108,11 @@ and a Redis 8.10.2 differential test.
 `SINTERCARD` supports multiple keys and `LIMIT`. `SPOP` and `SRANDMEMBER` use a
 randomized member order; a count above the set size returns the whole set, while
 repeating negative counts are capped at one million elements to bound
-allocation. Set store variants replace the destination and clear its previous
+allocation. Exact `SUNIONCARD` and `SDIFFCARD` count members without returning
+them. `LIMIT 0` means unlimited. `SUNIONCARD APPROX` returns an unsupported error.
+`HGETDEL` returns values in requested field order, with nil for missing or
+already-removed fields. Deleting the last field removes the key.
+Set store variants replace the destination and clear its previous
 TTL.
 `HRANDFIELD` follows the same clamping and cap rules, and `HRANDFIELD ...
 WITHVALUES` rejects counts outside ±`i64::MAX/2` because each field costs two
@@ -157,6 +162,19 @@ keeps `listpackex` for the life of the hash once any field TTL was set; ReRu
 returns to `listpack` when the last deadline is cleared, deleted, or expires.
 `OBJECT REFCOUNT` always returns `1` because values are never shared between
 keys. `OBJECT FREQ`, `OBJECT IDLETIME`, and `OBJECT HELP` are not implemented.
+
+`MEMORY USAGE key [SAMPLES count]` returns the estimated bytes for one key, or
+nil when the key is missing or expired. The number is that key's share of the
+logical dataset estimate used for `maxmemory` and `INFO memory`: the key name,
+a per-type value estimate, and fixed per-entry overhead. It is **not** Redis
+allocator memory or process RSS, and it does not match the number Redis reports
+for the same value. `SAMPLES` is accepted but ignored, because the estimate
+always covers the whole value; the count must still be a non-negative integer,
+and a missing or negative count or any other option returns `ERR syntax error`.
+The lookup does not change LRU or LFU state. `MEMORY DOCTOR`, `MEMORY HELP`,
+`MEMORY MALLOC-STATS`, `MEMORY PURGE`, and `MEMORY STATS` are not implemented.
+Redis documents
+[MEMORY USAGE](https://redis.io/docs/latest/commands/memory-usage/).
 
 AOF replay rewrites one key per batch. Collection keys are split by argument
 count and a 32 MiB payload budget. String values larger than that budget are
@@ -209,6 +227,13 @@ This differs from Redis's sampled active-expiry algorithm.
 `INFO memory` exposes `reru_retained_keys` (including expired entries not yet
 reclaimed) and `reru_expiry_index_keys`. `INFO stats` exposes
 `reru_active_expired_keys`, counting only keys physically removed by the worker.
+`INFO keyspace` reports database 0 in Redis 8.10.2's
+`db0:keys=...,expires=...,avg_ttl=...,subexpiry=...` format and omits the row
+when empty. It excludes expired keys and hashes whose fields have all expired,
+counts each live hash key with at least one live field deadline once in
+`subexpiry`, and calculates `avg_ttl` locally as the exact mean remaining
+key-level TTL in milliseconds across live expiring keys (or `0` when none
+expire) rather than Redis's sampled EWMA. See [INFO](https://redis.io/docs/latest/commands/info/).
 The index's memory overhead is not included in ReRu's logical maxmemory estimate.
 
 `--maxclients COUNT` defaults to 10000 and requires a positive integer. Accepted
@@ -253,11 +278,14 @@ through ReRu snapshots/AOF.
 `UNLINK` removes keys immediately but frees memory synchronously, unlike
 Redis's background reclamation. `DBSIZE` counts unexpired keys; the separate
 expiry worker reclaims idle keys. `TOUCH` updates the in-memory access order and frequency.
-`KEYS` and `SCAN` exclude expired keys. `SCAN` uses a sorted index offset as
-its cursor, applies `MATCH` and `TYPE` after selecting each page, and treats
-`COUNT` as a page-size hint. It rebuilds and sorts the live key list on every
-call, so large keyspaces need a more scalable cursor implementation. Changes
-to the keyspace during a scan can shift the index and repeat or skip keys.
+`KEYS` and `SCAN` exclude expired keys. Keyspace `SCAN` uses an opaque decimal
+cursor over a shared index. `COUNT` limits the number of candidates examined
+per page, capped at 4,096, plus one lookahead. Expiry, `MATCH` and `TYPE` can
+yield an empty page with a nonzero cursor. Continue until the cursor is `0`.
+A full iteration covers every key that stays eligible throughout. Keys inserted,
+deleted, or changed during the iteration may appear, repeat, or be omitted.
+Key order and cursor values can differ from Redis. Restart an iteration at `0`
+after a server restart or when switching servers.
 
 Sorted sets keep a member lookup map and a score-ordered index. Score changes
 update both indexes. Rank lookup is still linear in the number of members;
@@ -480,13 +508,20 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   implement Redis 7 multipart AOF manifests, automatic rewrite thresholds, configurable
   fsync policy, or arbitrary external AOF import. It cannot be combined with
   `--snapshot` or `--replicaof` yet. Without manual compaction, files grow with writes.
-- Optional `--replicaof HOST PORT` provides read-only ReRu replicas, initial
-  synchronization, subsequent full dataset snapshots and reconnection.
+- Optional `--replicaof HOST PORT` provides read-only ReRu replicas. Each
+  connection starts with a full snapshot. Subsequent frames contain only keys
+  changed by the command or transaction, with deletions represented by absent
+  values. A replica applies the batch atomically and invalidates watches for
+  those keys. Reconnecting starts a new full sync.
   `CONFIG SET` remains available on a replica; dataset writes do not, and
   eviction is skipped so a lowered `maxmemory` does not drop replicated keys.
-- Replication uses custom `RERUREP1` frames with changed-key metadata. Use matching
-  builds on both ends. Redis PSYNC, partial resynchronization, acknowledgments,
-  WAIT and failover are not implemented.
+- Replication uses custom `RERUREP2` frames. Upgrade the primary and replicas
+  together; earlier `RERUREP1` builds cannot exchange frames with this version.
+  Each frame is capped at 512 MiB. If a replica falls behind its eight-frame
+  queue, its connection closes after the queued frames drain and it reconnects
+  for a full sync. Replicas configured with `--snapshot` still write a complete
+  local snapshot for each update. Redis PSYNC, partial resynchronization,
+  acknowledgments, WAIT and failover are not implemented.
 - Persistence errors do not roll back the in-memory command. Disk failure
   recovery and configurable durability policy need further work.
 
@@ -547,9 +582,28 @@ without changing authentication or the protocol. RESP3 remains unimplemented.
 GETNAME returns nil when unnamed; SETNAME with an empty value clears the name.
 Names and library metadata accept printable ASCII without whitespace. SETINFO
 supports LIB-NAME and LIB-VER. INFO returns a subset: ID, peer/local addresses,
-name, age, database, default user, RESP version and library metadata. CLIENT LIST,
-KILL, UNBLOCK, TRACKING, detailed buffer metrics and other client operations
+name, age, database, default user, RESP version and library metadata.
+UNBLOCK, TRACKING, detailed buffer metrics and other client operations
 remain pending. Metadata is local to the connection and is never persisted.
+
+`CLIENT LIST` returns a bulk string with one newline-terminated line per client.
+It includes `id`, `addr`, `laddr`, `name`, `age`, `idle`, `db`, `sub`,
+`psub`, `multi`, `cmd`, `user`, and `resp`. It supports `ID id [id ...]`
+or `TYPE normal|replica|pubsub` (including the `slave` alias for `replica`).
+Replica rows represent inbound ReRu replication links. `TYPE master` returns
+an empty bulk string because outbound links to a primary are not registered.
+Redis's socket descriptors, queue and memory metrics, flags, and other extra
+fields are outside this subset.
+See [CLIENT LIST](https://redis.io/docs/latest/commands/client-list/).
+
+`CLIENT KILL ID id` and `CLIENT KILL ADDR ip:port` return the number of clients
+signaled to disconnect. Filters combine, and `SKIPME yes` (the default)
+excludes the caller. With `SKIPME no`, a matching caller receives its reply
+before closing. The legacy address-only form returns OK or a missing-client
+error. Shutdown wakes blocked commands and normal connection teardown removes
+subscriptions, WATCH registrations, and the client-limit permit. The
+`TYPE`, `USER`, `LADDR`, and `MAXAGE` filters remain unsupported.
+See [CLIENT KILL](https://redis.io/docs/latest/commands/client-kill/).
 
 `CLIENT REPLY ON|OFF|SKIP` controls command replies per connection. `OFF` and
 `SKIP` produce no reply themselves; `ON` replies `+OK`. `SKIP` suppresses the

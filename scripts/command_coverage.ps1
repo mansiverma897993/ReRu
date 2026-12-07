@@ -11,16 +11,19 @@ if (-not (Test-Path -LiteralPath $metadataDirectory -PathType Container)) {
 
 $repo = Split-Path -Parent $PSScriptRoot
 $inventory = Join-Path $repo 'docs/COMPATIBILITY.md'
-$areaPattern = '^\| (Connection|Strings/cache|Lists|Streams|Hashes|Sets|Sorted sets|Bitmaps|HyperLogLog|Geospatial|Keyspace|Transactions|Pub/Sub|Connection close|Authentication|Configuration|Observability|Server time|Persistence|Command introspection|Static Cluster) \|'
+$inventoryLines = Get-Content -LiteralPath $inventory
+$header = [array]::IndexOf($inventoryLines, '| Area | Commands | Current scope |')
+if ($header -lt 0) {
+    throw "Command inventory table not found in $inventory"
+}
 $implemented = @(
-    Get-Content -LiteralPath $inventory |
-        Where-Object { $_ -match $areaPattern } |
-        ForEach-Object {
-            $column = ($_ -split '\|')[2]
-            [regex]::Matches($column, '`([^`]+)`') | ForEach-Object { $_.Groups[1].Value }
-        } |
-        Sort-Object -Unique
+    for ($row = $header + 2; $row -lt $inventoryLines.Count; $row++) {
+        if ($inventoryLines[$row] -notmatch '^\| ') { break }
+        $column = ($inventoryLines[$row] -split '\|')[2]
+        [regex]::Matches($column, '`([^`]+)`') | ForEach-Object { $_.Groups[1].Value }
+    }
 )
+$implemented = @($implemented | Sort-Object -Unique)
 
 $reference = @(
     Get-ChildItem -LiteralPath $metadataDirectory -Filter '*.json' |
