@@ -17,6 +17,23 @@ pub struct Rewrite {
     base_size: AtomicU64,
 }
 
+// Runtime health of the append-only file. `failed` gates further writes after
+// an append or sync failure; `last_synced_pos` is the byte offset the server
+// knows reached the disk, so a failed append can be truncated back to it.
+pub struct State {
+    pub last_synced_pos: AtomicU64,
+    pub failed: AtomicBool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            last_synced_pos: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+}
+
 impl Default for Rewrite {
     fn default() -> Self {
         Self {
@@ -35,12 +52,13 @@ pub fn info(store: &Store) -> String {
         .as_ref()
         .and_then(|path| fs::metadata(path).ok())
         .map_or(0, |metadata| metadata.len());
-    format!("aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\naof_current_size:{size}\r\naof_base_size:{}\r\n\r\n",
+    format!("aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\naof_current_size:{size}\r\naof_base_size:{}\r\naof_last_write_status:{}\r\n\r\n",
         u8::from(store.aof_path.is_some()),
         u8::from(state.running.load(Ordering::Acquire)),
         if state.last_ok.load(Ordering::Relaxed) { "ok" } else { "err" },
         state.completed.load(Ordering::Relaxed),
-        state.base_size.load(Ordering::Relaxed))
+        state.base_size.load(Ordering::Relaxed),
+        if store.aof_state.failed.load(Ordering::Relaxed) { "err" } else { "ok" })
 }
 
 struct Temporary(PathBuf);
@@ -153,6 +171,15 @@ pub fn bgrewrite(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                     state.base_size.store(size, Ordering::Relaxed);
                     state.completed.fetch_add(1, Ordering::Relaxed);
                     state.last_ok.store(true, Ordering::Relaxed);
+                    // Update last_synced_pos to the new AOF size after rewrite.
+                    worker_store
+                        .aof_state
+                        .last_synced_pos
+                        .store(size, Ordering::Release);
+                    worker_store
+                        .aof_state
+                        .failed
+                        .store(false, Ordering::Release);
                 }
                 Err(error) => {
                     state.last_ok.store(false, Ordering::Relaxed);
@@ -434,6 +461,7 @@ pub fn append(
     path: &Path,
     changed_keys: &[Vec<u8>],
     entries: &HashMap<Vec<u8>, Entry>,
+    state: &State,
 ) -> io::Result<()> {
     let mut output = Vec::new();
     command(&mut output, &[b"MULTI"]);
@@ -450,12 +478,36 @@ pub fn append(
         }
     }
     command(&mut output, &[b"EXEC"]);
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let original_len = file.metadata()?.len();
+    // Open without the append flag: Windows rejects set_len on append handles,
+    // and a failed append must be truncated back to the last synced position.
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let synced = state.last_synced_pos.load(Ordering::Acquire);
+    let current = file.metadata()?.len();
+    if current < synced {
+        // The file was replaced or truncated behind our back (rewrite install
+        // is gated separately); relearn the position rather than corrupt it.
+        state.last_synced_pos.store(current, Ordering::Release);
+        state.failed.store(false, Ordering::Release);
+        return Err(invalid("AOF shrank below the last synced position"));
+    }
+    file.seek(SeekFrom::Start(current))?;
     if let Err(error) = file.write_all(&output).and_then(|_| file.sync_data()) {
-        let _ = file.set_len(original_len);
+        // The in-memory write stands, so mark the AOF unhealthy and truncate
+        // the file back to the last position known to be on disk. Every later
+        // write fails with MISCONF until the next replay or rewrite recovers.
+        state.failed.store(true, Ordering::Release);
+        let _ = file.set_len(synced);
+        let _ = file.sync_data();
+        state.last_synced_pos.store(synced, Ordering::Release);
         return Err(error);
     }
+    let end = file.metadata()?.len();
+    state.last_synced_pos.store(end, Ordering::Release);
     Ok(())
 }
 
@@ -531,10 +583,13 @@ pub fn replay(path: &Path, store: &Store) -> io::Result<()> {
         reader.get_mut().set_len(committed)?;
     }
     store.pending_keys.lock().unwrap().clear();
+    let size = reader.get_ref().metadata()?.len();
+    store.aof_rewrite.base_size.store(size, Ordering::Relaxed);
     store
-        .aof_rewrite
-        .base_size
-        .store(reader.get_ref().metadata()?.len(), Ordering::Relaxed);
+        .aof_state
+        .last_synced_pos
+        .store(size, Ordering::Release);
+    store.aof_state.failed.store(false, Ordering::Release);
     Ok(())
 }
 

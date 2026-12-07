@@ -32,7 +32,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   truncated by the 500 ms socket write timeout.
 - The AOF writer splits large keys below the replay bulk limit, and snapshots
   with more than 1,000,000 keys decode again.
-- AOF write failures return `-MISCONF` and keep the client connection open.
+- AOF write failures return `-MISCONF` and keep the client connection open. On failure,
+  the AOF file is truncated back to the last known good position and further writes
+  are blocked until recovery via server restart or successful `BGREWRITEAOF`.
 - `ZADD ... GT|LT INCR` compares the resulting score instead of the increment.
 - Negative hash-field expiry values are rejected instead of deleting fields.
 - Out-of-range score and weight literals are rejected instead of storing
