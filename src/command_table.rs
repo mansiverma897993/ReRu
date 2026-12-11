@@ -61,6 +61,10 @@ const COMMANDS: &[&str] = &[
     "geodist",
     "geohash",
     "geopos",
+    "georadius",
+    "georadius_ro",
+    "georadiusbymember",
+    "georadiusbymember_ro",
     "geosearch",
     "geosearchstore",
     "get",
@@ -339,6 +343,8 @@ fn metadata(name: &str) -> Metadata {
         "zunionstore" | "zinterstore" | "zdiffstore" => -4,
         "sunionstore" | "sinterstore" | "sdiffstore" => -3,
         "geosearch" => -7,
+        "georadius" | "georadius_ro" => -6,
+        "georadiusbymember" | "georadiusbymember_ro" => -5,
         "geosearchstore" => -8,
         "geoadd" => -5,
         "geodist" => -4,
@@ -556,6 +562,12 @@ pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
         // The migration handler validates slot ownership and returns NOKEY
         // when the source lacks the key, even while the slot is migrating.
         "migrate" => return Some(Vec::new()),
+        "georadius" | "georadiusbymember" => {
+            command.get(1)?;
+            let mut indices = vec![1];
+            indices.extend(crate::geo::store_key_index(command));
+            return Some(indices);
+        }
         "lmpop" | "zmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zunion"
         | "zinter" | "zdiff" => return count_range(1, 2),
         "blmpop" | "bzmpop" => return count_range(2, 3),
