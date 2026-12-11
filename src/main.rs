@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -96,6 +97,7 @@ struct SharedStore {
     command_gate: Mutex<()>,
     snapshot_path: Option<PathBuf>,
     aof_path: Option<PathBuf>,
+    aof_state: aof::State,
     aof_rewrite: aof::Rewrite,
     auth: auth::Settings,
     rdb: rdb::Persistence,
@@ -466,9 +468,21 @@ fn save_and_publish(store: &Store) -> io::Result<()> {
     {
         return Ok(());
     }
+    // Check if AOF is in failed state before attempting writes.
+    // When AOF is failed, subsequent write attempts should return MISCONF.
+    if store.aof_path.is_some() && store.aof_state.failed.load(Ordering::Acquire) {
+        return Err(io::Error::other(
+            "AOF is in error state, cannot persist writes",
+        ));
+    }
     let result = (|| {
         if let Some(path) = &store.aof_path {
-            aof::append(path, &changed_keys, &store.entries.lock().unwrap())?;
+            aof::append(
+                path,
+                &changed_keys,
+                &store.entries.lock().unwrap(),
+                &store.aof_state,
+            )?;
         }
         if let Some(path) = &store.snapshot_path {
             let bytes = persistence::encode(&store.entries.lock().unwrap())?;
@@ -2509,6 +2523,7 @@ fn main() -> io::Result<()> {
         latency: latency::Monitor::default(),
         slowlog: slowlog::SlowLog::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
+        aof_state: aof::State::default(),
         client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),
         auth: auth::Settings::new(requirepass),
