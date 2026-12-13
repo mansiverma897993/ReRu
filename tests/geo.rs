@@ -8,6 +8,318 @@ mod common;
 use client::{array, integer, ok, Client, Reply};
 use common::Server;
 
+#[test]
+fn legacy_radius_readonly_variants_work_on_replicas() {
+    let primary = Server::start();
+    let replica = Server::start_with(&["--replicaof", "127.0.0.1", &primary.port.to_string()]);
+    let mut c = Client::new(&replica);
+    for name in [b"GEORADIUS".as_slice(), b"GEORADIUS_RO"] {
+        let expected = if name.ends_with(b"_RO") {
+            array(vec![])
+        } else {
+            Reply::Error(b"READONLY You can't write against a read only replica.".to_vec())
+        };
+        assert_eq!(
+            c.call(&[name, b"missing", b"0", b"0", b"1", b"km"]),
+            expected
+        );
+    }
+    for name in [b"GEORADIUSBYMEMBER".as_slice(), b"GEORADIUSBYMEMBER_RO"] {
+        let expected = if name.ends_with(b"_RO") {
+            array(vec![])
+        } else {
+            Reply::Error(b"READONLY You can't write against a read only replica.".to_vec())
+        };
+        assert_eq!(
+            c.call(&[name, b"missing", b"member", b"1", b"km"]),
+            expected
+        );
+    }
+}
+
+#[test]
+fn legacy_radius_store_respects_noeviction() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"GEOADD", b"cities", b"13", b"38", b"center"]),
+        integer(1)
+    );
+    assert_eq!(c.call(&[b"CONFIG", b"SET", b"maxmemory", b"1"]), ok());
+    assert_eq!(watcher.call(&[b"WATCH", b"out"]), ok());
+    assert_eq!(
+        c.call(&[
+            b"GEORADIUSBYMEMBER",
+            b"cities",
+            b"center",
+            b"1",
+            b"km",
+            b"STORE",
+            b"out"
+        ]),
+        Reply::Error(b"OOM command not allowed when used memory > 'maxmemory'.".to_vec())
+    );
+    assert_eq!(c.call(&[b"EXISTS", b"out"]), integer(0));
+    assert_eq!(
+        c.call(&[b"GEORADIUSBYMEMBER_RO", b"cities", b"center", b"1", b"km"]),
+        array(vec![bulk(b"center")])
+    );
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"GET", b"out"]), client::queued());
+    assert_eq!(watcher.call(&[b"EXEC"]), array(vec![Reply::Bulk(None)]));
+}
+
+#[test]
+fn legacy_geo_radius_queries_and_errors() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(
+        c.call(&[
+            b"GEOADD",
+            b"cities",
+            b"13.361389",
+            b"38.115556",
+            b"Palermo",
+            b"15.087269",
+            b"37.502669",
+            b"Catania"
+        ]),
+        integer(2)
+    );
+    let expected = array(vec![bulk(b"Palermo"), bulk(b"Catania")]);
+    for name in [b"GEORADIUS".as_slice(), b"GEORADIUS_RO"] {
+        assert_eq!(
+            c.call(&[name, b"cities", b"13", b"38", b"200", b"km", b"ASC"]),
+            expected
+        );
+        assert_eq!(
+            c.call(&[
+                name, b"cities", b"13", b"38", b"200", b"km", b"DESC", b"COUNT", b"1", b"ANY"
+            ]),
+            array(vec![bulk(b"Catania")])
+        );
+        assert_eq!(
+            c.call(&[name, b"cities", b"13", b"38", b"bad", b"km"]),
+            Reply::Error(b"ERR need numeric radius".to_vec())
+        );
+        assert_eq!(
+            c.call(&[name, b"cities", b"13", b"38", b"-1", b"km"]),
+            Reply::Error(b"ERR radius cannot be negative".to_vec())
+        );
+        assert_eq!(
+            c.call(&[name, b"cities", b"13", b"38", b"200", b"bad"]),
+            Reply::Error(b"ERR unsupported unit provided. please use M, KM, FT, MI".to_vec())
+        );
+        assert_eq!(
+            c.call(&[name, b"cities", b"13", b"38", b"200", b"km", b"COUNT", b"0"]),
+            Reply::Error(b"ERR COUNT must be > 0".to_vec())
+        );
+    }
+    for name in [b"GEORADIUSBYMEMBER".as_slice(), b"GEORADIUSBYMEMBER_RO"] {
+        assert_eq!(
+            c.call(&[name, b"cities", b"Palermo", b"200", b"km", b"ASC"]),
+            expected
+        );
+        assert_eq!(
+            c.call(&[name, b"cities", b"Palermo", b"0", b"m"]),
+            array(vec![bulk(b"Palermo")])
+        );
+        assert_eq!(
+            c.call(&[name, b"cities", b"missing", b"200", b"km"]),
+            Reply::Error(b"ERR could not decode requested zset member".to_vec())
+        );
+        assert_eq!(
+            c.call(&[name, b"missing", b"missing", b"200", b"km"]),
+            array(vec![])
+        );
+    }
+    assert_eq!(
+        c.call(&[
+            b"GEORADIUS_RO",
+            b"cities",
+            b"13",
+            b"38",
+            b"200",
+            b"km",
+            b"STORE",
+            b"out"
+        ]),
+        Reply::Error(b"ERR syntax error".to_vec())
+    );
+    assert_eq!(c.call(&[b"GEORADIUS", b"cities", b"13", b"38", b"200", b"km", b"WITHDIST", b"STORE", b"out"]), Reply::Error(b"ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options".to_vec()));
+    assert_eq!(c.call(&[b"SET", b"string", b"value"]), ok());
+    assert_eq!(
+        c.call(&[b"GEORADIUS", b"string", b"13", b"38", b"200", b"km"]),
+        Reply::Error(b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec())
+    );
+}
+
+#[test]
+fn legacy_geo_radius_store_is_durable_and_invalidates_watches() {
+    let path = common::temp_path("reru-radius", ".aof");
+    {
+        let server = Server::start_with(&["--appendonly", path.to_str().unwrap()]);
+        let mut c = Client::new(&server);
+        let mut watcher = Client::new(&server);
+        assert_eq!(
+            c.call(&[
+                b"GEOADD",
+                b"cities",
+                b"13.361389",
+                b"38.115556",
+                b"Pa\0lermo",
+                b"15.087269",
+                b"37.502669",
+                b"Catania"
+            ]),
+            integer(2)
+        );
+        assert_eq!(c.call(&[b"SET", b"out", b"old", b"EX", b"60"]), ok());
+        assert_eq!(watcher.call(&[b"WATCH", b"out"]), ok());
+        assert_eq!(
+            c.call(&[
+                b"GEORADIUSBYMEMBER",
+                b"cities",
+                b"Pa\0lermo",
+                b"200",
+                b"km",
+                b"ASC",
+                b"STOREDIST",
+                b"out"
+            ]),
+            integer(2)
+        );
+        assert_eq!(c.call(&[b"TTL", b"out"]), integer(-1));
+        assert_eq!(watcher.call(&[b"MULTI"]), ok());
+        assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+        assert_eq!(
+            c.call(&[b"ZSCORE", b"out", b"Catania"]),
+            bulk(b"166.27415156960032")
+        );
+        assert_eq!(
+            c.call(&[
+                b"GEORADIUSBYMEMBER",
+                b"cities",
+                b"Pa\0lermo",
+                b"200",
+                b"km",
+                b"STORE",
+                b"cities"
+            ]),
+            integer(2)
+        );
+        assert_eq!(
+            c.call(&[
+                b"GEORADIUS",
+                b"missing",
+                b"0",
+                b"0",
+                b"1",
+                b"km",
+                b"STORE",
+                b"out"
+            ]),
+            integer(0)
+        );
+        assert_eq!(c.call(&[b"EXISTS", b"out"]), integer(0));
+        assert_eq!(c.call(&[b"MULTI"]), ok());
+        assert_eq!(
+            c.call(&[
+                b"GEORADIUSBYMEMBER",
+                b"cities",
+                b"Pa\0lermo",
+                b"200",
+                b"km",
+                b"STORE",
+                b"saved\0key"
+            ]),
+            client::queued()
+        );
+        assert_eq!(c.call(&[b"EXEC"]), array(vec![integer(2)]));
+    }
+    {
+        let server = Server::start_with(&["--appendonly", path.to_str().unwrap()]);
+        let mut c = Client::new(&server);
+        assert_eq!(
+            c.call(&[b"ZRANGE", b"saved\0key", b"0", b"-1"]),
+            array(vec![bulk(b"Pa\0lermo"), bulk(b"Catania")])
+        );
+        assert_eq!(c.call(&[b"EXISTS", b"out"]), integer(0));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn legacy_geo_radius_matches_redis_reference() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    let mut reference = Client::on_port(port.parse().unwrap());
+    let setup: &[&[u8]] = &[
+        b"GEOADD",
+        b"radius-reference",
+        b"13.361389",
+        b"38.115556",
+        b"Palermo",
+        b"15.087269",
+        b"37.502669",
+        b"Catania",
+    ];
+    reference.call(&[b"DEL", b"radius-reference"]);
+    assert_eq!(c.call(setup), reference.call(setup));
+    for name in [
+        b"GEORADIUS".as_slice(),
+        b"GEORADIUS_RO",
+        b"GEORADIUSBYMEMBER",
+        b"GEORADIUSBYMEMBER_RO",
+    ] {
+        let member = name.starts_with(b"GEORADIUSBYMEMBER");
+        let base: Vec<&[u8]> = if member {
+            vec![name, b"radius-reference", b"Palermo", b"200", b"km"]
+        } else {
+            vec![name, b"radius-reference", b"13", b"38", b"200", b"km"]
+        };
+        for options in [
+            vec![b"ASC".as_slice()],
+            vec![b"DESC".as_slice(), b"COUNT", b"1"],
+            vec![b"ASC".as_slice(), b"COUNT", b"2", b"ANY"],
+            vec![b"ASC".as_slice(), b"WITHDIST", b"WITHHASH", b"WITHCOORD"],
+            vec![b"WITHDIST".as_slice(), b"WITHDIST", b"DESC", b"ASC"],
+            vec![b"COUNT".as_slice(), b"0"],
+            vec![b"COUNT".as_slice(), b"x"],
+            vec![b"STORE".as_slice(), b"radius-store"],
+            vec![b"STOREDIST".as_slice(), b"radius-store", b"WITHHASH"],
+            vec![b"STORE".as_slice()],
+            vec![b"ANY".as_slice()],
+            vec![b"ANY".as_slice(), b"COUNT", b"2", b"ASC"],
+            vec![b"COUNT".as_slice(), b"2", b"ASC", b"ANY"],
+            vec![b"COUNT".as_slice(), b"1", b"COUNT", b"2"],
+            vec![
+                b"STORE".as_slice(),
+                b"radius-store",
+                b"STOREDIST",
+                b"radius-store",
+            ],
+        ] {
+            let mut args = base.clone();
+            args.extend(options);
+            assert_eq!(c.call(&args), reference.call(&args), "{args:?}");
+        }
+        for radius in [b"0".as_slice(), b"-1", b"nan", b"inf", b"bad"] {
+            let mut args = base.clone();
+            let radius_at = args.len() - 2;
+            args[radius_at] = radius;
+            args.push(b"ASC");
+            assert_eq!(c.call(&args), reference.call(&args), "{args:?}");
+        }
+        assert_eq!(c.call(&base[..2]), reference.call(&base[..2]));
+    }
+    reference.call(&[b"DEL", b"radius-reference", b"radius-store"]);
+}
+
 fn bulk(value: &[u8]) -> Reply {
     Reply::Bulk(Some(value.to_vec()))
 }

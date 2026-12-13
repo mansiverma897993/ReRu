@@ -9,6 +9,32 @@ use std::net::TcpListener;
 use std::process::Command;
 
 const FIRST_ID: &str = "1111111111111111111111111111111111111111";
+
+#[test]
+fn legacy_geo_store_routes_source_and_destination_keys() {
+    let (a, _b) = pair();
+    let mut c = Client::new(&a);
+    assert_eq!(
+        c.call(&[b"GEOADD", b"{bar}geo", b"13", b"38", b"STORE"]),
+        integer(1)
+    );
+    for name in [b"GEORADIUS".as_slice(), b"GEORADIUSBYMEMBER"] {
+        let mut query: Vec<&[u8]> = if name == b"GEORADIUS" {
+            vec![name, b"{bar}geo", b"13", b"38", b"1", b"km"]
+        } else {
+            vec![name, b"{bar}geo", b"STORE", b"1", b"km"]
+        };
+        query.extend([b"STORE".as_slice(), b"{foo}out"]);
+        assert_eq!(
+            c.call(&query),
+            Reply::Error(b"CROSSSLOT Keys in request don't hash to the same slot".to_vec())
+        );
+        *query.last_mut().unwrap() = b"{bar}out";
+        assert_eq!(c.call(&query), integer(1));
+    }
+    assert_eq!(c.call(&[b"ZCARD", b"{bar}out"]), integer(1));
+}
+
 const SECOND_ID: &str = "2222222222222222222222222222222222222222";
 
 fn free_port() -> u16 {

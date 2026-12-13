@@ -15,6 +15,7 @@ enum Command {
     Hash,
     Search,
     SearchStore,
+    Radius { member: bool, read_only: bool },
 }
 
 fn parse(name: &[u8]) -> Option<Command> {
@@ -30,6 +31,16 @@ fn parse(name: &[u8]) -> Option<Command> {
         Some(Command::Search)
     } else if name.eq_ignore_ascii_case(b"GEOSEARCHSTORE") {
         Some(Command::SearchStore)
+    } else if name.eq_ignore_ascii_case(b"GEORADIUS")
+        || name.eq_ignore_ascii_case(b"GEORADIUS_RO")
+        || name.eq_ignore_ascii_case(b"GEORADIUSBYMEMBER")
+        || name.eq_ignore_ascii_case(b"GEORADIUSBYMEMBER_RO")
+    {
+        let upper = name.to_ascii_uppercase();
+        Some(Command::Radius {
+            member: upper.starts_with(b"GEORADIUSBYMEMBER"),
+            read_only: upper.ends_with(b"_RO"),
+        })
     } else {
         None
     }
@@ -42,18 +53,53 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         Command::Distance => command.len() == 4 || command.len() == 5,
         Command::Search => command.len() >= 7,
         Command::SearchStore => command.len() >= 8,
+        Command::Radius { member, .. } => command.len() >= if member { 5 } else { 6 },
     })
 }
 
 pub fn is_mutating(command: &[Vec<u8>]) -> bool {
     matches!(
         parse(&command[0]),
-        Some(Command::Add | Command::SearchStore)
+        Some(
+            Command::Add
+                | Command::SearchStore
+                | Command::Radius {
+                    read_only: false,
+                    ..
+                }
+        )
     )
 }
 
 fn wrong_type() -> Vec<u8> {
     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_vec()
+}
+
+// Skip positional arguments and option operands so binary member/key names
+// that happen to spell STORE are never interpreted as option keywords.
+pub(crate) fn store_key_index(command: &[Vec<u8>]) -> Option<usize> {
+    let Some(Command::Radius {
+        member,
+        read_only: false,
+    }) = parse(command.first()?)
+    else {
+        return None;
+    };
+    let mut at = if member { 5 } else { 6 };
+    let mut destination = None;
+    while at < command.len() {
+        let arg = &command[at];
+        if arg.eq_ignore_ascii_case(b"STORE") || arg.eq_ignore_ascii_case(b"STOREDIST") {
+            command.get(at + 1)?;
+            destination = Some(at + 1);
+            at += 2;
+        } else if arg.eq_ignore_ascii_case(b"COUNT") {
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    destination
 }
 
 fn coordinate(bytes: &[u8]) -> Option<f64> {
@@ -343,6 +389,7 @@ struct SearchOptions {
     with_hash: bool,
     with_coordinates: bool,
     store_distance: bool,
+    destination: Option<Vec<u8>>,
 }
 
 fn unit_factor(unit: &[u8]) -> Option<f64> {
@@ -434,7 +481,7 @@ fn parse_search(command: &[Vec<u8>], stored: bool) -> Result<SearchOptions, Vec<
     } else {
         return Err(protocol::error("syntax error"));
     };
-    let mut options = SearchOptions {
+    let options = SearchOptions {
         origin,
         shape,
         factor,
@@ -444,15 +491,34 @@ fn parse_search(command: &[Vec<u8>], stored: bool) -> Result<SearchOptions, Vec<
         with_hash: false,
         with_coordinates: false,
         store_distance: false,
+        destination: None,
     };
+    parse_options(command, at, options, stored)
+}
+
+fn parse_options(
+    command: &[Vec<u8>],
+    mut at: usize,
+    mut options: SearchOptions,
+    stored: bool,
+) -> Result<SearchOptions, Vec<u8>> {
+    let legacy = matches!(parse(&command[0]), Some(Command::Radius { .. }));
+    let mut any = false;
+    let can_store = matches!(
+        parse(&command[0]),
+        Some(Command::Radius {
+            read_only: false,
+            ..
+        })
+    );
     while at < command.len() {
         let arg = &command[at];
         if (arg.eq_ignore_ascii_case(b"ASC") || arg.eq_ignore_ascii_case(b"DESC"))
-            && options.descending.is_none()
+            && (legacy || options.descending.is_none())
         {
             options.descending = Some(arg.eq_ignore_ascii_case(b"DESC"));
             at += 1;
-        } else if arg.eq_ignore_ascii_case(b"COUNT") && options.count.is_none() {
+        } else if arg.eq_ignore_ascii_case(b"COUNT") && (legacy || options.count.is_none()) {
             let raw = command
                 .get(at + 1)
                 .ok_or_else(|| protocol::error("syntax error"))?;
@@ -468,25 +534,105 @@ fn parse_search(command: &[Vec<u8>], stored: bool) -> Result<SearchOptions, Vec<
                 .get(at)
                 .is_some_and(|arg| arg.eq_ignore_ascii_case(b"ANY"))
             {
+                any = true;
                 at += 1;
             }
-        } else if !stored && arg.eq_ignore_ascii_case(b"WITHDIST") && !options.with_distance {
+        } else if legacy && arg.eq_ignore_ascii_case(b"ANY") {
+            any = true;
+            at += 1;
+        } else if !stored
+            && arg.eq_ignore_ascii_case(b"WITHDIST")
+            && (legacy || !options.with_distance)
+        {
             options.with_distance = true;
             at += 1;
-        } else if !stored && arg.eq_ignore_ascii_case(b"WITHHASH") && !options.with_hash {
+        } else if !stored && arg.eq_ignore_ascii_case(b"WITHHASH") && (legacy || !options.with_hash)
+        {
             options.with_hash = true;
             at += 1;
-        } else if !stored && arg.eq_ignore_ascii_case(b"WITHCOORD") && !options.with_coordinates {
+        } else if !stored
+            && arg.eq_ignore_ascii_case(b"WITHCOORD")
+            && (legacy || !options.with_coordinates)
+        {
             options.with_coordinates = true;
             at += 1;
         } else if stored && arg.eq_ignore_ascii_case(b"STOREDIST") && !options.store_distance {
             options.store_distance = true;
             at += 1;
+        } else if can_store
+            && (arg.eq_ignore_ascii_case(b"STORE") || arg.eq_ignore_ascii_case(b"STOREDIST"))
+        {
+            options.destination = Some(
+                command
+                    .get(at + 1)
+                    .ok_or_else(|| protocol::error("syntax error"))?
+                    .clone(),
+            );
+            options.store_distance = arg.eq_ignore_ascii_case(b"STOREDIST");
+            at += 2;
         } else {
             return Err(protocol::error("syntax error"));
         }
     }
+    if options.destination.is_some()
+        && (options.with_distance || options.with_hash || options.with_coordinates)
+    {
+        return Err(protocol::error("STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options"));
+    }
+    if legacy && any && options.count.is_none() {
+        return Err(protocol::error("the ANY argument requires COUNT argument"));
+    }
+    if legacy && !any && options.count.is_some() && options.descending.is_none() {
+        options.descending = Some(false);
+    }
     Ok(options)
+}
+
+fn parse_radius(command: &[Vec<u8>], member: bool) -> Result<SearchOptions, Vec<u8>> {
+    let radius_at = if member { 3 } else { 4 };
+    let origin = if member {
+        Origin::Member(command[2].clone())
+    } else {
+        let (Some(longitude), Some(latitude)) = (coordinate(&command[2]), coordinate(&command[3]))
+        else {
+            return Err(protocol::error("value is not a valid float"));
+        };
+        if !(-180.0..=180.0).contains(&longitude)
+            || !(-LATITUDE_LIMIT..=LATITUDE_LIMIT).contains(&latitude)
+        {
+            return Err(protocol::error(&format!(
+                "invalid longitude,latitude pair {longitude:.6},{latitude:.6}"
+            )));
+        }
+        Origin::Coordinates(longitude, latitude)
+    };
+    let radius = std::str::from_utf8(&command[radius_at])
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| !value.is_nan())
+        .ok_or_else(|| protocol::error("need numeric radius"))?;
+    if radius < 0.0 {
+        return Err(protocol::error("radius cannot be negative"));
+    }
+    let factor = unit_factor(&command[radius_at + 1])
+        .ok_or_else(|| protocol::error("unsupported unit provided. please use M, KM, FT, MI"))?;
+    parse_options(
+        command,
+        radius_at + 2,
+        SearchOptions {
+            origin,
+            shape: Shape::Radius(radius * factor),
+            factor,
+            descending: None,
+            count: None,
+            with_distance: false,
+            with_hash: false,
+            with_coordinates: false,
+            store_distance: false,
+            destination: None,
+        },
+        false,
+    )
 }
 
 fn distance_meters(first: (f64, f64), second: (f64, f64)) -> f64 {
@@ -514,7 +660,12 @@ struct SearchResult {
 }
 
 fn search(command: &[Vec<u8>], store: &Store, stored: bool) -> Vec<u8> {
-    let options = match parse_search(command, stored) {
+    let radius = matches!(parse(&command[0]), Some(Command::Radius { .. }));
+    let parsed = match parse(&command[0]) {
+        Some(Command::Radius { member, .. }) => parse_radius(command, member),
+        _ => parse_search(command, stored),
+    };
+    let options = match parsed {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -532,6 +683,9 @@ fn search(command: &[Vec<u8>], store: &Store, stored: bool) -> Vec<u8> {
             .and_then(|scores| scores.get(member))
             .and_then(decode),
     };
+    if radius && scores.is_some() && center.is_none() {
+        return protocol::error("could not decode requested zset member");
+    }
     let mut results = Vec::new();
     if let (Some(scores), Some(center)) = (scores, center) {
         for (member, hash) in scores.entries() {
@@ -574,8 +728,12 @@ fn search(command: &[Vec<u8>], store: &Store, stored: bool) -> Vec<u8> {
     if let Some(count) = options.count {
         results.truncate(count);
     }
-    if stored {
-        let destination = &command[1];
+    let destination = if stored {
+        Some(&command[1])
+    } else {
+        options.destination.as_ref()
+    };
+    if let Some(destination) = destination {
         let had_destination = entries.remove(destination).is_some();
         if !results.is_empty() {
             let mut output = SortedSet::default();
@@ -647,6 +805,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         Command::Distance => distance(command, store),
         Command::Search => search(command, store, false),
         Command::SearchStore => search(command, store, true),
+        Command::Radius { .. } => search(command, store, false),
     })
 }
 

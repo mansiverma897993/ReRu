@@ -17,6 +17,10 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `GEORADIUS`, `GEORADIUSBYMEMBER`, and their `_RO` variants using
+  the existing geo search engine, with decorated replies, count/order options,
+  and sorted-set `STORE`/`STOREDIST` destinations.
+
 - Added the `keyspace` section to `INFO` (`db0:keys,expires,avg_ttl,subexpiry`),
   omitting the `db0` row when empty, excluding expired keys, counting live hash
   keys with field deadlines once in `subexpiry`, and reporting the local mean
