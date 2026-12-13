@@ -463,6 +463,19 @@ pub fn append(
     entries: &HashMap<Vec<u8>, Entry>,
     state: &State,
 ) -> io::Result<()> {
+    if let Err(error) = append_inner(path, changed_keys, entries, state) {
+        state.failed.store(true, Ordering::Release);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn append_inner(
+    path: &Path,
+    changed_keys: &[Vec<u8>],
+    entries: &HashMap<Vec<u8>, Entry>,
+    state: &State,
+) -> io::Result<()> {
     let mut output = Vec::new();
     command(&mut output, &[b"MULTI"]);
     let mut keys = changed_keys.to_vec();
@@ -489,10 +502,7 @@ pub fn append(
     let synced = state.last_synced_pos.load(Ordering::Acquire);
     let current = file.metadata()?.len();
     if current < synced {
-        // The file was replaced or truncated behind our back (rewrite install
-        // is gated separately); relearn the position rather than corrupt it.
-        state.last_synced_pos.store(current, Ordering::Release);
-        state.failed.store(false, Ordering::Release);
+        state.failed.store(true, Ordering::Release);
         return Err(invalid("AOF shrank below the last synced position"));
     }
     file.seek(SeekFrom::Start(current))?;
