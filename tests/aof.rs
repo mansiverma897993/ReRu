@@ -17,6 +17,20 @@ fn bulk(value: &[u8]) -> Reply {
     Reply::Bulk(Some(value.to_vec()))
 }
 
+fn persistence_info(client: &mut Client) -> String {
+    match client.call(&[b"INFO", b"PERSISTENCE"]) {
+        Reply::Bulk(Some(value)) => String::from_utf8(value).unwrap(),
+        reply => panic!("expected INFO bulk reply, got {reply:?}"),
+    }
+}
+
+fn info_has(info: &str, field: &str, value: impl std::fmt::Display) {
+    assert!(
+        info.lines().any(|line| line == format!("{field}:{value}")),
+        "INFO did not contain {field}:{value}\n{info}"
+    );
+}
+
 #[test]
 fn aof_restores_types_binary_values_and_absolute_expiry() {
     let path = path();
@@ -260,6 +274,255 @@ fn aof_clamps_legacy_out_of_range_field_deadlines() {
         ));
     }
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn short_write_keeps_memory_and_restart_discards_the_partial_transaction() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    let safe_length;
+    {
+        let server = Server::start_with_env(
+            &["--appendonly", filename],
+            &[("RERU_AOF_FAULTS", "short_write=2,truncate=1")],
+        );
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"SET", b"a", b"1", b"PX", b"60000"]), ok());
+        safe_length = std::fs::metadata(&path).unwrap().len();
+
+        assert!(matches!(
+            client.call(&[b"SET", b"b", b"2"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        assert_eq!(client.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+        assert_eq!(client.call(&[b"GET", b"b"]), bulk(b"2"));
+        assert!(std::fs::metadata(&path).unwrap().len() > safe_length);
+
+        let info = persistence_info(&mut client);
+        info_has(&info, "aof_last_write_status", "err");
+        info_has(&info, "aof_write_state", "repairable");
+        info_has(&info, "aof_write_failures", 1);
+        info_has(&info, "aof_last_synced_size", safe_length);
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"GET", b"a"]), bulk(b"1"));
+        assert!(
+            matches!(client.call(&[b"PTTL", b"a"]), Reply::Integer(ttl) if ttl > 0 && ttl <= 60000)
+        );
+        assert_eq!(client.call(&[b"GET", b"b"]), Reply::Bulk(None));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_sync_repairs_on_the_next_write_and_requeues_the_failed_key() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    {
+        let server = Server::start_with_env(
+            &["--appendonly", filename],
+            &[("RERU_AOF_FAULTS", "sync=2")],
+        );
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"SET", b"a", b"1"]), ok());
+        let safe_length = std::fs::metadata(&path).unwrap().len();
+        assert!(matches!(
+            client.call(&[b"SET", b"b", b"2"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), safe_length);
+        assert_eq!(client.call(&[b"SET", b"c", b"3"]), ok());
+        let info = persistence_info(&mut client);
+        info_has(&info, "aof_last_write_status", "ok");
+        info_has(&info, "aof_write_state", "ok");
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"GET", b"a"]), bulk(b"1"));
+        assert_eq!(client.call(&[b"GET", b"b"]), bulk(b"2"));
+        assert_eq!(client.call(&[b"GET", b"c"]), bulk(b"3"));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn complete_batch_may_replay_when_sync_and_rollback_both_fail() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    {
+        let server = Server::start_with_env(
+            &["--appendonly", filename],
+            &[("RERU_AOF_FAULTS", "sync=2,truncate=1")],
+        );
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"SET", b"a", b"1"]), ok());
+        assert!(matches!(
+            client.call(&[b"SET", b"b", b"2"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        assert_eq!(client.call(&[b"GET", b"b"]), bulk(b"2"));
+        let info = persistence_info(&mut client);
+        info_has(&info, "aof_write_state", "repairable");
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"GET", b"a"]), bulk(b"1"));
+        assert_eq!(client.call(&[b"GET", b"b"]), bulk(b"2"));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_truncation_blocks_mutations_until_repair_succeeds() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    {
+        let server = Server::start_with_env(
+            &["--appendonly", filename],
+            &[("RERU_AOF_FAULTS", "short_write=2,truncate=4")],
+        );
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"SET", b"a", b"1"]), ok());
+        assert!(matches!(
+            client.call(&[b"SET", b"b", b"2"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        for command in [
+            &[b"SET".as_slice(), b"c", b"3"][..],
+            &[b"DEL".as_slice(), b"a"][..],
+            &[b"INCR".as_slice(), b"counter"][..],
+        ] {
+            assert!(matches!(
+                client.call(command),
+                Reply::Error(message) if message.starts_with(b"MISCONF")
+            ));
+        }
+        assert_eq!(client.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+        assert_eq!(client.call(&[b"GET", b"c"]), Reply::Bulk(None));
+        assert_eq!(client.call(&[b"GET", b"a"]), bulk(b"1"));
+        assert_eq!(client.call(&[b"EXISTS", b"counter"]), integer(0));
+        let info = persistence_info(&mut client);
+        info_has(&info, "aof_last_write_status", "err");
+        info_has(&info, "aof_write_state", "repairable");
+        assert_eq!(client.call(&[b"SET", b"d", b"4"]), ok());
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"GET", b"a"]), bulk(b"1"));
+        assert_eq!(client.call(&[b"GET", b"b"]), bulk(b"2"));
+        assert_eq!(client.call(&[b"GET", b"c"]), Reply::Bulk(None));
+        assert_eq!(client.call(&[b"GET", b"d"]), bulk(b"4"));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_aof_gates_exec_and_blocking_pop_before_mutation() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    let server = Server::start_with_env(
+        &["--appendonly", filename],
+        &[("RERU_AOF_FAULTS", "short_write=2,truncate=3")],
+    );
+    let mut client = Client::new(&server);
+    assert_eq!(client.call(&[b"RPUSH", b"list", b"item"]), integer(1));
+    assert!(matches!(
+        client.call(&[b"SET", b"failed", b"value"]),
+        Reply::Error(message) if message.starts_with(b"MISCONF")
+    ));
+
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(
+        client.call(&[b"SET", b"queued", b"value"]),
+        Reply::Simple(b"QUEUED".to_vec())
+    );
+    assert!(matches!(
+        client.call(&[b"EXEC"]),
+        Reply::Error(message) if message.starts_with(b"MISCONF")
+    ));
+    assert_eq!(client.call(&[b"GET", b"queued"]), Reply::Bulk(None));
+    assert!(matches!(
+        client.call(&[b"BLPOP", b"list", b"0"]),
+        Reply::Error(message) if message.starts_with(b"MISCONF")
+    ));
+    assert_eq!(client.call(&[b"LLEN", b"list"]), integer(1));
+    drop(server);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn shortened_aof_requires_rewrite_before_writes_resume() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"SET", b"old", b"kept"]), ok());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(5)
+            .unwrap();
+        assert!(matches!(
+            client.call(&[b"SET", b"blocked", b"1"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        assert!(matches!(
+            client.call(&[b"SET", b"blocked-again", b"2"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        assert_eq!(client.call(&[b"GET", b"old"]), bulk(b"kept"));
+        assert_eq!(
+            client.call(&[b"BGREWRITEAOF"]),
+            Reply::Simple(b"Background append only file rewriting started".to_vec())
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let info = persistence_info(&mut client);
+            if info.contains("aof_rewrite_in_progress:0")
+                && info.contains("aof_rewrites:1")
+                && info.contains("aof_last_write_status:ok")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rewrite timed out:\n{info}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(client.call(&[b"SET", b"new", b"works"]), ok());
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"GET", b"old"]), bulk(b"kept"));
+        assert_eq!(client.call(&[b"GET", b"new"]), bulk(b"works"));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn invalid_debug_fault_settings_are_ignored() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    let server = Server::start_with_env(
+        &["--appendonly", filename],
+        &[("RERU_AOF_FAULTS", "bogus=1,short_write=x")],
+    );
+    let mut client = Client::new(&server);
+    assert_eq!(client.call(&[b"SET", b"normal", b"works"]), ok());
+    let info = persistence_info(&mut client);
+    info_has(&info, "aof_write_failures", 0);
+    info_has(&info, "aof_last_write_status", "ok");
+    drop(server);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

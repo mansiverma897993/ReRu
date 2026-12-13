@@ -592,7 +592,12 @@ pub fn blocking_read(
             return Ok(b"*-1\r\n".to_vec());
         }
         let response = crate::execute_checked(command, store, false);
-        crate::save_and_publish(store)?;
+        if response.starts_with(b"-MISCONF ") {
+            return Ok(response);
+        }
+        if let Err(error) = crate::save_and_publish(store) {
+            return Ok(crate::misconf(&error));
+        }
         if response != b"*-1\r\n"
             || options.block.is_none()
             || options.ids.iter().any(Option::is_some)

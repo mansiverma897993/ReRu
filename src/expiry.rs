@@ -147,6 +147,18 @@ pub fn start(store: &Store) -> io::Result<()> {
                 let Ok(_gate) = store.command_gate.try_lock() else {
                     continue;
                 };
+                if let Some(path) = &store.aof_path {
+                    if store.aof_state.is_failed() {
+                        continue;
+                    }
+                    if let Err(error) = crate::aof::admit(path, &store.aof_state) {
+                        if !reported_error {
+                            eprintln!("expiry paused after AOF admission failure: {error}");
+                            reported_error = true;
+                        }
+                        continue;
+                    }
+                }
                 expire_cycle(&store);
                 // Also retry changes retained after an earlier persistence failure.
                 match save_and_publish(&store) {
