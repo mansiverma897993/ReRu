@@ -599,14 +599,10 @@ pub fn admit(path: &Path, state: &State) -> io::Result<()> {
         _ => {}
     }
 
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            state.fail(REPAIRABLE, &error);
-            return Err(error);
-        }
-    };
-    let length = match file.metadata() {
+    // Healthy admission verifies the durable boundary without requiring write
+    // permission. The append itself reports a newly denied write; later
+    // commands are then refused before mutation.
+    let length = match fs::metadata(path) {
         Ok(metadata) => metadata.len(),
         Err(error) => {
             state.fail(REPAIRABLE, &error);
