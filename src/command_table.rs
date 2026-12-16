@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use crate::protocol;
+use crate::{protocol, pubsub::glob_matches};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
@@ -44,6 +44,7 @@ const COMMANDS: &[&str] = &[
     "command",
     "command|count",
     "command|info",
+    "command|list",
     "client|getname",
     "client|id",
     "client|info",
@@ -328,7 +329,7 @@ fn metadata(name: &str) -> Metadata {
         "auth" | "pubsub" | "client|list" | "getex" | "lpop" | "rpop" | "hrandfield" | "spop"
         | "srandmember" | "zpopmin" | "zpopmax" | "pfadd" | "pfcount" | "pfmerge" | "scan"
         | "touch" | "mget" | "del" | "unlink" | "exists" | "watch" | "sunion" | "sinter"
-        | "sdiff" | "bitcount" | "bitfield" | "bitfield_ro" | "command|info" => -2,
+        | "sdiff" | "bitcount" | "bitfield" | "bitfield_ro" | "command|info" | "command|list" => -2,
         "set" | "mset" | "msetnx" | "lcs" | "client|kill" => -3,
         "setex" | "psetex" | "setrange" | "setbit" | "xgroup|destroy" => 4,
         "hset" | "hmset" | "zadd" => -4,
@@ -375,15 +376,15 @@ fn metadata(name: &str) -> Metadata {
     };
 
     let (first_key, last_key, key_step) = match name {
-        "command" | "command|count" | "command|info" | "acl" | "acl|whoami" | "auth" | "asking"
-        | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
-        | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|getname"
-        | "client|id" | "client|info" | "client|kill" | "client|list" | "client|reply"
-        | "client|setinfo" | "client|setname" | "client|unblock" | "config" | "config|get"
-        | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo" | "exec"
-        | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi" | "object"
-        | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit" | "randomkey"
-        | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
+        "command" | "command|count" | "command|info" | "command|list" | "acl" | "acl|whoami"
+        | "auth" | "asking" | "cluster|setslot" | "cluster" | "cluster|keyslot"
+        | "cluster|shards" | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client"
+        | "client|getname" | "client|id" | "client|info" | "client|kill" | "client|list"
+        | "client|reply" | "client|setinfo" | "client|setname" | "client|unblock" | "config"
+        | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo"
+        | "exec" | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi"
+        | "object" | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit"
+        | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
         | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
         | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
         | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"
@@ -641,7 +642,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         {
             None => command.len() == 1,
             Some(b"COUNT") => command.len() == 2,
-            Some(b"INFO") => true,
+            Some(b"INFO") | Some(b"LIST") => true,
             _ => true,
         },
     )
@@ -677,6 +678,43 @@ pub fn execute(command: &[Vec<u8>]) -> Vec<u8> {
             return protocol::error("wrong number of arguments for 'command|count' command");
         }
         return format!(":{}\r\n", root_commands().len()).into_bytes();
+    }
+    if subcommand.eq_ignore_ascii_case(b"LIST") {
+        let pattern = match command {
+            [_, _] => None,
+            [_, _, filterby, filter, value] if filterby.eq_ignore_ascii_case(b"FILTERBY") => {
+                match filter.to_ascii_uppercase().as_slice() {
+                    b"PATTERN" => Some(value.as_slice()),
+                    b"MODULE" => {
+                        return protocol::error(
+                            "COMMAND LIST FILTERBY MODULE is not supported by ReRu",
+                        );
+                    }
+                    b"ACLCAT" => {
+                        return protocol::error(
+                            "COMMAND LIST FILTERBY ACLCAT is not supported by ReRu",
+                        );
+                    }
+                    _ => return protocol::error("syntax error"),
+                }
+            }
+            _ => return protocol::error("syntax error"),
+        };
+        let names = root_commands()
+            .into_iter()
+            .chain(
+                COMMANDS
+                    .iter()
+                    .filter(|name| name.contains('|'))
+                    .map(|name| (*name).to_owned()),
+            )
+            .filter(|name| pattern.is_none_or(|pattern| glob_matches(pattern, name.as_bytes())))
+            .collect::<BTreeSet<_>>();
+        let names = names
+            .into_iter()
+            .map(String::into_bytes)
+            .collect::<Vec<_>>();
+        return protocol::array(&names);
     }
     protocol::unknown_subcommand("COMMAND", subcommand)
 }
