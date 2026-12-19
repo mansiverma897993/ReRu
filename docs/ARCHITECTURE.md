@@ -79,7 +79,7 @@ authentication settings, and the pub/sub hub.
 | Module | Responsibility |
 | --- | --- |
 | `main.rs` | Core types, command dispatch, blocking helpers, client loop, startup |
-| `command_table.rs` | Metadata for `COMMAND`, `COMMAND COUNT`, and `COMMAND INFO` |
+| `command_table.rs` | Metadata for `COMMAND`, `COMMAND COUNT`, `COMMAND INFO`, and `COMMAND LIST` |
 | `cluster.rs` | Two-node slot ownership, migration states, routing, transfer, and topology replies |
 | `lib.rs` | Library root; exports `protocol` for out-of-tree tooling such as `fuzz/` |
 | `protocol.rs` | RESP2 reader and reply writers; size and argument limits |

@@ -6,7 +6,7 @@ mod client;
 mod common;
 use client::{array, integer, ok, queued, Client, Reply};
 use common::Server;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -199,6 +199,22 @@ fn listed_commands(entries: &[Reply], names: &mut Vec<Vec<Vec<u8>>>) {
         listed_commands(children, names);
     }
 }
+fn command_list_names(c: &mut Client, args: &[&[u8]]) -> BTreeSet<String> {
+    let mut command = vec![b"COMMAND".as_slice(), b"LIST"];
+    command.extend_from_slice(args);
+    let Reply::Array(Some(names)) = c.call(&command) else {
+        panic!("COMMAND LIST must return an array")
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let Reply::Bulk(Some(bytes)) = name else {
+                panic!("COMMAND LIST entries must be bulk strings")
+            };
+            String::from_utf8(bytes).unwrap()
+        })
+        .collect()
+}
 fn reset() -> Reply {
     Reply::Simple(b"RESET".to_vec())
 }
@@ -300,6 +316,112 @@ fn command_introspection_reports_dispatch_metadata_and_unknown_names_in_place() 
         Reply::Error(b"ERR unknown subcommand 'FOO'. Try COMMAND HELP.".to_vec())
     );
     assert_eq!(c.call(&[b"CONFIG", b"RESETSTAT"]), ok());
+}
+
+#[test]
+fn command_list_filters_names_and_matches_metadata_inventory() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+
+    assert_eq!(
+        c.call(&[b"COMMAND", b"LIST", b"FILTERBY", b"PATTERN", b"get"]),
+        array(vec![bulk(b"get")])
+    );
+    assert_eq!(
+        c.call(&[b"COMMAND", b"LIST", b"FILTERBY", b"PATTERN", b"client|*"]),
+        array(vec![
+            bulk(b"client|getname"),
+            bulk(b"client|id"),
+            bulk(b"client|info"),
+            bulk(b"client|kill"),
+            bulk(b"client|list"),
+            bulk(b"client|reply"),
+            bulk(b"client|setinfo"),
+            bulk(b"client|setname"),
+            bulk(b"client|unblock"),
+        ])
+    );
+    assert_eq!(
+        command_list_names(&mut c, &[b"filterby", b"pattern", b"config*"]),
+        BTreeSet::from([
+            "config".to_owned(),
+            "config|get".to_owned(),
+            "config|resetstat".to_owned(),
+            "config|set".to_owned(),
+        ])
+    );
+    assert_eq!(
+        command_list_names(&mut c, &[b"FILTERBY", b"PATTERN", b"command*"]),
+        BTreeSet::from([
+            "command".to_owned(),
+            "command|count".to_owned(),
+            "command|info".to_owned(),
+            "command|list".to_owned(),
+        ])
+    );
+    assert_eq!(
+        command_list_names(&mut c, &[b"FILTERBY", b"PATTERN", b"?et"]),
+        BTreeSet::from(["get".to_owned(), "set".to_owned()])
+    );
+    assert_eq!(
+        c.call(&[b"COMMAND", b"LIST", b"FILTERBY", b"PATTERN", b"GET"]),
+        array(vec![])
+    );
+    assert_eq!(
+        c.call(&[b"COMMAND", b"LIST", b"FILTERBY", b"PATTERN", b"non_exists*"]),
+        array(vec![])
+    );
+
+    let listed = command_list_names(&mut c, &[]);
+    let Reply::Array(Some(entries)) = c.call(&[b"COMMAND"]) else {
+        panic!("COMMAND must return an array")
+    };
+    let mut names = Vec::new();
+    listed_commands(&entries, &mut names);
+    let advertised: BTreeSet<String> = names
+        .iter()
+        .map(|parts| {
+            parts
+                .iter()
+                .map(|part| String::from_utf8(part.clone()).unwrap())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    assert_eq!(listed, advertised);
+    assert!(listed.contains("command|list"));
+    assert!(listed.contains("client|list"));
+    assert!(listed.contains("client"));
+
+    for args in [
+        vec![b"COMMAND".as_slice(), b"LIST", b"bad_arg"],
+        vec![b"COMMAND".as_slice(), b"LIST", b"FILTERBY"],
+        vec![b"COMMAND".as_slice(), b"LIST", b"FILTERBY", b"PATTERN"],
+        vec![
+            b"COMMAND".as_slice(),
+            b"LIST",
+            b"FILTERBY",
+            b"PATTERN",
+            b"get",
+            b"extra",
+        ],
+        vec![b"COMMAND".as_slice(), b"LIST", b"FILTERBY", b"BAD", b"get"],
+        vec![b"COMMAND".as_slice(), b"LIST", b"x", b"y", b"z"],
+    ] {
+        assert_eq!(
+            c.call(&args),
+            Reply::Error(b"ERR syntax error".to_vec()),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        c.call(&[b"COMMAND", b"LIST", b"FILTERBY", b"MODULE", b"m"]),
+        Reply::Error(b"ERR COMMAND LIST FILTERBY MODULE is not supported by ReRu".to_vec())
+    );
+    assert_eq!(
+        c.call(&[b"COMMAND", b"LIST", b"FILTERBY", b"ACLCAT", b"connection"]),
+        Reply::Error(b"ERR COMMAND LIST FILTERBY ACLCAT is not supported by ReRu".to_vec())
+    );
 }
 
 #[test]
@@ -578,6 +700,14 @@ fn common_connection_sequences_match_redis_reference() {
         vec![b"SUBSCRIBE".as_slice(), b"reru-diff:reset"],
         vec![b"RESET".as_slice()],
         vec![b"PING".as_slice()],
+        vec![
+            b"COMMAND".as_slice(),
+            b"LIST",
+            b"FILTERBY",
+            b"PATTERN",
+            b"get",
+        ],
+        vec![b"COMMAND".as_slice(), b"LIST", b"bad_arg"],
     ] {
         assert_eq!(ours.call(&command), redis.call(&command), "{command:?}");
     }

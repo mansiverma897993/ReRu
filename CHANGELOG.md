@@ -17,6 +17,11 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `COMMAND LIST [FILTERBY PATTERN pattern]`, which returns implemented
+  command and subcommand names from the command metadata registry with
+  Redis-compatible glob filtering. `FILTERBY MODULE` and `FILTERBY ACLCAT`
+  return explicit unsupported errors.
+
 - Added sparse arrays and the `AR*` command family, including independent
   insertion cursors, ring resizing, ranges, predicates and aggregates. Arrays
   participate in snapshots, AOF rewrite/reload, replication and Cluster
