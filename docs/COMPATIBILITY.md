@@ -28,7 +28,7 @@ tests; it does not certify complete compatibility with Redis.
 | Observability | `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/), [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), [`SLOWLOG LEN`](https://redis.io/docs/latest/commands/slowlog-len/), [`SLOWLOG RESET`](https://redis.io/docs/latest/commands/slowlog-reset/) | Partial `memory`, `stats`, `clients`, `persistence`, and `keyspace` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases (`INFO keyspace` reports `db0` with `keys`, `expires`, `avg_ttl`, and `subexpiry`); only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command. The slowlog records the newest commands first, keeps at most `slowlog-max-len` entries, treats a negative `slowlog-log-slower-than` as disabled, and truncates entries to 32 arguments and 128 bytes per argument; `SLOWLOG GET` defaults to 10 entries and accepts `-1` for all. Blocking commands are not added to the slowlog and queued commands are not logged individually |
 | Server time | `TIME` | Epoch seconds and microseconds as RESP2 bulk strings |
 | Persistence | `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, `RESTORE`, `BGREWRITEAOF` | Initial Redis RDB interoperability; supported values, key expiry, checksums, REPLACE/ABSTTL; manual single-file AOF compaction |
-| Command introspection | [`COMMAND`](https://redis.io/docs/latest/commands/command/), `COMMAND COUNT`, `COMMAND INFO` | Lists ReRu's implemented command metadata, counts entries, or looks up names |
+| Command introspection | [`COMMAND`](https://redis.io/docs/latest/commands/command/), `COMMAND COUNT`, `COMMAND INFO`, [`COMMAND LIST`](https://redis.io/docs/latest/commands/command-list/) | Lists ReRu's implemented command metadata, counts entries, looks up names, or lists implemented command and subcommand names with optional glob filtering |
 | Two-node Cluster | `CLUSTER KEYSLOT`, `CLUSTER SHARDS`, `CLUSTER SLOTS`, `CLUSTER SETSLOT`, `ASKING`, `MIGRATE` | Manual slot migration and binary-safe ReRu-to-ReRu key transfer, ASK/MOVED/TRYAGAIN, persistent ownership with `--cluster-state`; no gossip or failover |
 
 `COMMAND` entries use the ten-field Redis 8 reply shape: name, arity, flags,
@@ -40,12 +40,20 @@ positions; clients cannot use this reply to discover their keys yet.
 Subcommands are nested under their parent command. `COMMAND INFO`
 with no names returns all entries; named lookups preserve order and return nil
 for unknown names. `COMMAND` and `COMMAND INFO` return the same top-level
-entries, and `COMMAND COUNT` counts those entries. Redis documents
+entries, and `COMMAND COUNT` counts those entries. `COMMAND LIST` returns the
+implemented command and subcommand names from the same registry as a flat RESP2
+array, using `parent|subcommand` for subcommands, and includes container
+commands. `COMMAND LIST FILTERBY PATTERN pattern` filters names with
+case-insensitive Redis glob matching; an unmatched pattern returns an empty
+array. `FILTERBY MODULE` and `FILTERBY ACLCAT` are unsupported until ReRu has
+module and ACL metadata, and return explicit errors instead of empty arrays.
+Malformed filters return `ERR syntax error`. Redis documents
 [`COMMAND`](https://redis.io/docs/latest/commands/command/),
-[`COMMAND COUNT`](https://redis.io/docs/latest/commands/command-count/), and
-[`COMMAND INFO`](https://redis.io/docs/latest/commands/command-info/).
+[`COMMAND COUNT`](https://redis.io/docs/latest/commands/command-count/),
+[`COMMAND INFO`](https://redis.io/docs/latest/commands/command-info/), and
+[`COMMAND LIST`](https://redis.io/docs/latest/commands/command-list/).
 
-ReRu lists **270 commands and subcommands**. Of these, **264 match (57.5%)** the
+ReRu lists **271 commands and subcommands**. Of these, **265 match (57.7%)** the
 459 entries in the pinned Redis 8.10.2 command JSON inventory. The other six
 are vector commands absent from that inventory. This measures command names.
 Run
