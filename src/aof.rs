@@ -729,35 +729,41 @@ fn append_inner(
         ));
     }
 
-    let mut output = Vec::new();
-    command(&mut output, &[b"MULTI"]);
+    let mut body = Vec::new();
+    command(&mut body, &[b"MULTI"]);
     let mut keys = changed_keys.to_vec();
     keys.sort();
     let now = Instant::now();
     for key in keys {
-        command(&mut output, &[b"DEL", &key]);
+        command(&mut body, &[b"DEL", &key]);
         if let Some(entry) = entries
             .get(&key)
             .filter(|entry| entry.expires_at.is_none_or(|deadline| deadline.at > now))
         {
-            append_value(&mut output, &key, entry)?;
+            append_value(&mut body, &key, entry)?;
         }
     }
-    command(&mut output, &[b"EXEC"]);
+    let mut commit = Vec::new();
+    command(&mut commit, &[b"EXEC"]);
     file.seek(SeekFrom::Start(synced))?;
     let (short_write, fail_sync) = state.append_faults();
     if short_write {
-        let half = output.len() / 2;
-        file.write_all(&output[..half])?;
+        let half = body.len() / 2;
+        file.write_all(&body[..half])?;
         return Err(io::Error::other("injected AOF short write"));
     }
-    file.write_all(&output)?;
+    file.write_all(&body)?;
     if fail_sync {
         return Err(io::Error::other("injected AOF sync failure"));
     }
     file.sync_data()?;
-    let expected = synced
-        .checked_add(output.len() as u64)
+    file.write_all(&commit)?;
+    file.sync_data()?;
+    let body_end = synced
+        .checked_add(body.len() as u64)
+        .ok_or_else(|| invalid("AOF position overflow"))?;
+    let expected = body_end
+        .checked_add(commit.len() as u64)
         .ok_or_else(|| invalid("AOF position overflow"))?;
     if file.metadata()?.len() != expected {
         return Err(invalid("AOF length differs after append"));

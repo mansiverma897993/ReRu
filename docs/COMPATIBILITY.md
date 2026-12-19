@@ -224,11 +224,15 @@ testing: `short_write=N`, `sync=N`, and `truncate=K` can be combined with
 commas. Invalid names and numbers are ignored. The hook is not compiled into
 release builds and adds no dependency.
 
-Known limitation: if a full transaction was written, `sync_data` failed, and
-truncation also failed, that syntactically complete transaction may replay
-after restart despite the `MISCONF` reply. The single-file format has no
-checksums to distinguish it from a completed batch. This recovery behavior is
-ReRu-specific; Redis's AOF recovery and multi-part format differ. See
+Each append commits in two phases: ReRu writes and syncs the transaction body,
+then writes and syncs its closing `EXEC` marker. If syncing the body fails and
+truncation also fails, restart replay discards the unterminated `MULTI` batch
+and keeps the previously synced prefix, including its TTLs. The remaining
+limitation is a failure of only the final `EXEC` sync combined with failed
+truncation: the complete batch may still replay because the single-file format
+has no checksums to distinguish it from a committed batch. This recovery
+behavior is ReRu-specific; Redis's AOF recovery and multi-part format differ.
+See
 [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
 
 ## Memory limit and eviction

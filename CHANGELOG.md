@@ -80,8 +80,10 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   establishes a new boundary for a shortened AOF (restart cannot restore a
   physically lost prefix). Failed commands remain visible in memory and their
   keys are retried after recovery. `INFO persistence` reports the AOF write
-  state and failure details. A complete transaction may replay after restart if
-  its fsync and the rollback truncation both fail.
+  state and failure details. Appends sync the transaction body before writing
+  the closing `EXEC`, so a body-sync failure with failed rollback leaves an
+  unterminated batch that restart replay discards. If only the final `EXEC` sync
+  and rollback both fail, the complete batch may still replay.
 - `ZADD ... GT|LT INCR` compares the resulting score instead of the increment.
 - Negative hash-field expiry values are rejected instead of deleting fields.
 - Out-of-range score and weight literals are rejected instead of storing
