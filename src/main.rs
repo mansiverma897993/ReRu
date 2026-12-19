@@ -29,6 +29,7 @@ mod sorted_sets;
 mod stream_groups;
 mod streams;
 mod vector_sets;
+mod waiters;
 
 use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use waiters::{Interest, Waiter};
 
 #[derive(Clone)]
 enum Value {
@@ -95,6 +97,7 @@ impl Entry {
 struct SharedStore {
     entries: Mutex<Dataset>,
     changed: Condvar,
+    waiters: waiters::Queues,
     command_gate: Mutex<()>,
     snapshot_path: Option<PathBuf>,
     aof_path: Option<PathBuf>,
@@ -663,7 +666,7 @@ fn try_blocking_pop(
     keys: &[Vec<u8>],
     store: &Store,
     from_right: bool,
-    recheck: bool,
+    waiter: &Waiter<'_>,
 ) -> Option<Vec<u8>> {
     for key in keys {
         remove_expired(entries, key);
@@ -684,6 +687,9 @@ fn try_blocking_pop(
                 if items.is_empty() {
                     continue;
                 }
+                if !waiter.has_turn(key, |interest| matches!(interest, Interest::List)) {
+                    return None;
+                }
                 let value = if from_right {
                     items.pop_back().unwrap()
                 } else {
@@ -697,7 +703,7 @@ fn try_blocking_pop(
             }
             // A type change alone does not wake a blocked client, but a wrong
             // type earlier in the list still wins once another key is ready.
-            Some(_) if recheck && !servable => {}
+            Some(_) if waiter.waiting() && !servable => {}
             Some(_) => {
                 return Some(
                     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
@@ -788,7 +794,7 @@ fn try_multi_pop(
     entries: &mut Dataset,
     options: &MultiPopOptions<'_>,
     store: &Store,
-    recheck: bool,
+    waiter: &Waiter<'_>,
 ) -> Option<Vec<u8>> {
     for key in options.keys {
         remove_expired(entries, key);
@@ -808,6 +814,9 @@ fn try_multi_pop(
                 if items.is_empty() {
                     continue;
                 }
+                if !waiter.has_turn(key, |interest| matches!(interest, Interest::List)) {
+                    return None;
+                }
                 let count = options.count.min(items.len());
                 let values = if options.from_right {
                     (0..count)
@@ -825,7 +834,7 @@ fn try_multi_pop(
                 reply.extend(protocol::array(&values));
                 return Some(reply);
             }
-            Some(_) if recheck && !servable => {}
+            Some(_) if waiter.waiting() && !servable => {}
             Some(_) => {
                 return Some(
                     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
@@ -916,13 +925,13 @@ fn try_zpop(
     entries: &mut Dataset,
     options: &ZPopOptions<'_>,
     store: &Store,
-    recheck: bool,
+    waiter: &Waiter<'_>,
 ) -> Option<Vec<u8>> {
     for key in options.keys {
         remove_expired(entries, key);
     }
     // A type error is only reported once the search could return data.
-    let servable = recheck
+    let servable = waiter.waiting()
         && options.keys.iter().any(|key| {
             matches!(
                 entries.get(key).map(|entry| &entry.value),
@@ -937,6 +946,9 @@ fn try_zpop(
             }) => {
                 if scores.is_empty() {
                     continue;
+                }
+                if !waiter.has_turn(key, |interest| matches!(interest, Interest::SortedSet)) {
+                    return None;
                 }
                 let selected: Vec<_> = if options.from_max {
                     scores
@@ -979,7 +991,7 @@ fn try_zpop(
             }
             // A type change alone does not wake a blocked client, but a wrong
             // type earlier in the list still wins once another key is ready.
-            Some(_) if recheck && !servable => {}
+            Some(_) if waiter.waiting() && !servable => {}
             Some(_) => {
                 return Some(
                     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
@@ -1003,7 +1015,7 @@ fn zpop_command(
         Err(error) => return error,
     };
     let blocking = command[0].eq_ignore_ascii_case(b"BZMPOP") || options.legacy;
-    let mut recheck = false;
+    let mut waiter = Waiter::new(store, probe);
     loop {
         if connection_closed(probe) {
             return b"*-1\r\n".to_vec();
@@ -1012,20 +1024,23 @@ fn zpop_command(
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
+        if waiter.cancelled(options.deadline) {
+            return blocking_timeout_reply(probe);
+        }
         let mut entries = store.entries.lock().unwrap();
-        if let Some(response) = try_zpop(&mut entries, &options, store, recheck) {
+        if let Some(response) = try_zpop(&mut entries, &options, store, &waiter) {
             return response;
         }
         if !blocking || !allow_blocking {
             return b"*-1\r\n".to_vec();
         }
+        waiter.park(options.keys, |_| Interest::SortedSet);
         drop(gate);
         entries = match wait_for_change(store, entries, options.deadline, probe) {
             Some(entries) => entries,
             None => return blocking_timeout_reply(probe),
         };
         drop(entries);
-        recheck = true;
     }
 }
 
@@ -1063,7 +1078,7 @@ fn blocking_move(
         move_command.extend_from_slice(&command[1..5]);
         move_command
     };
-    let mut recheck = false;
+    let mut waiter = Waiter::new(store, probe);
     loop {
         if connection_closed(probe) {
             return b"*-1\r\n".to_vec();
@@ -1072,12 +1087,18 @@ fn blocking_move(
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
+        if waiter.cancelled(deadline) {
+            return blocking_timeout_reply(probe);
+        }
         let mut entries = store.entries.lock().unwrap();
         remove_expired(&mut entries, &command[1]);
         let available = match entries.get(&command[1]).map(|entry| &entry.value) {
-            Some(Value::List(items)) => !items.is_empty(),
+            Some(Value::List(items)) => {
+                !items.is_empty()
+                    && waiter.has_turn(&command[1], |interest| matches!(interest, Interest::List))
+            }
             // A source that changed type stays blocked after the first pass.
-            Some(_) => !recheck,
+            Some(_) => !waiter.waiting(),
             None => false,
         };
         if available {
@@ -1093,12 +1114,12 @@ fn blocking_move(
         if !allow_blocking {
             return b"$-1\r\n".to_vec();
         }
+        waiter.park(&command[1..2], |_| Interest::List);
         drop(gate);
         entries = match wait_for_change(store, entries, deadline, probe) {
             Some(entries) => entries,
             None => return blocking_timeout_reply(probe),
         };
-        recheck = true;
         drop(entries);
     }
 }
@@ -1160,20 +1181,28 @@ fn try_xread(
     keys: &[Vec<u8>],
     ids: &[streams::StreamId],
     count: usize,
-    recheck: bool,
+    waiter: &Waiter<'_>,
 ) -> Result<Option<Vec<u8>>, Vec<u8>> {
     let mut groups = Vec::new();
     let mut wrong_type = false;
-    for (key, id) in keys.iter().zip(ids) {
+    let mut has_older_reader = false;
+    for key in keys {
         remove_expired(entries, key);
+    }
+    for (key, id) in keys.iter().zip(ids) {
         match entries.get(key).map(|entry| &entry.value) {
             Some(Value::Stream(stream)) => {
                 let found = stream.after(*id, count);
                 if !found.is_empty() {
-                    groups.push((key, streams::stream_entries(&found)));
+                    let latest = stream.entries.last().unwrap().id;
+                    has_older_reader |= !waiter.has_turn(
+                        key,
+                        |interest| matches!(interest, Interest::Stream(after) if *after < latest),
+                    );
+                    groups.push((key, found));
                 }
             }
-            Some(_) if recheck => wrong_type = true,
+            Some(_) if waiter.waiting() => wrong_type = true,
             Some(_) => {
                 return Err(
                     b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
@@ -1191,11 +1220,14 @@ fn try_xread(
             b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_vec(),
         );
     }
+    if has_older_reader {
+        return Ok(None);
+    }
     let mut response = format!("*{}\r\n", groups.len()).into_bytes();
-    for (key, encoded_entries) in groups {
+    for (key, entries) in groups {
         response.extend_from_slice(b"*2\r\n");
         response.extend(protocol::bulk(key));
-        response.extend(encoded_entries);
+        response.extend(streams::stream_entries(&entries));
     }
     Ok(Some(response))
 }
@@ -1546,7 +1578,7 @@ fn execute_command(
                 Err(error) => error,
                 Ok(deadline) => {
                     let keys = &command[1..command.len() - 1];
-                    let mut recheck = false;
+                    let mut waiter = Waiter::new(store, probe);
                     loop {
                         if connection_closed(probe) {
                             break b"*-1\r\n".to_vec();
@@ -1555,25 +1587,28 @@ fn execute_command(
                         if client_killed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
+                        if waiter.cancelled(deadline) {
+                            break blocking_timeout_reply(probe);
+                        }
                         let mut entries = store.entries.lock().unwrap();
                         if let Some(response) = try_blocking_pop(
                             &mut entries,
                             keys,
                             store,
                             command[0].eq_ignore_ascii_case(b"BRPOP"),
-                            recheck,
+                            &waiter,
                         ) {
                             break response;
                         }
                         if !allow_blocking {
                             break b"*-1\r\n".to_vec();
                         }
+                        waiter.park(keys, |_| Interest::List);
                         drop(gate);
                         entries = match wait_for_change(store, entries, deadline, probe) {
                             Some(entries) => entries,
                             None => break blocking_timeout_reply(probe),
                         };
-                        recheck = true;
                         drop(entries);
                     }
                 }
@@ -1590,7 +1625,7 @@ fn execute_command(
         match parse_multi_pop(command, blocking) {
             Err(error) => error,
             Ok(options) => {
-                let mut recheck = false;
+                let mut waiter = Waiter::new(store, probe);
                 loop {
                     if connection_closed(probe) {
                         break b"*-1\r\n".to_vec();
@@ -1600,19 +1635,22 @@ fn execute_command(
                     if client_killed(probe) {
                         break b"*-1\r\n".to_vec();
                     }
+                    if waiter.cancelled(options.deadline) {
+                        break blocking_timeout_reply(probe);
+                    }
                     let mut entries = store.entries.lock().unwrap();
-                    if let Some(response) = try_multi_pop(&mut entries, &options, store, recheck) {
+                    if let Some(response) = try_multi_pop(&mut entries, &options, store, &waiter) {
                         break response;
                     }
                     if !blocking || !allow_blocking {
                         break b"*-1\r\n".to_vec();
                     }
+                    waiter.park(options.keys, |_| Interest::List);
                     drop(gate);
                     entries = match wait_for_change(store, entries, options.deadline, probe) {
                         Some(entries) => entries,
                         None => break blocking_timeout_reply(probe),
                     };
-                    recheck = true;
                     drop(entries);
                 }
             }
@@ -1799,45 +1837,35 @@ fn execute_command(
                             }
                             _ => None,
                         };
-                        let mut recheck = false;
+                        let blocking = allow_blocking && options.block.is_some();
+                        let mut waiter = Waiter::new(store, probe.filter(|_| blocking));
                         loop {
                             if connection_closed(probe) {
                                 break b"*-1\r\n".to_vec();
+                            }
+                            if waiter.cancelled(deadline) {
+                                break blocking_timeout_reply(probe);
                             }
                             match try_xread(
                                 &mut entries,
                                 options.keys,
                                 &ids,
                                 options.count,
-                                recheck,
+                                &waiter,
                             ) {
                                 Err(error) => break error,
                                 Ok(Some(response)) => break response,
                                 Ok(None) => {}
                             }
-                            if !allow_blocking {
+                            if !blocking {
                                 break b"*-1\r\n".to_vec();
                             }
-                            if options.block.is_some() {
-                                drop(gate.take());
-                            }
-                            match options.block {
-                                None => break b"*-1\r\n".to_vec(),
-                                Some(duration) if duration.is_zero() => {
-                                    entries = match wait_for_change(store, entries, None, probe) {
-                                        Some(entries) => entries,
-                                        None => break blocking_timeout_reply(probe),
-                                    }
-                                }
-                                Some(_) => {
-                                    entries = match wait_for_change(store, entries, deadline, probe)
-                                    {
-                                        Some(entries) => entries,
-                                        None => break blocking_timeout_reply(probe),
-                                    };
-                                }
-                            }
-                            recheck = true;
+                            waiter.park(options.keys, |index| Interest::Stream(ids[index]));
+                            drop(gate.take());
+                            entries = match wait_for_change(store, entries, deadline, probe) {
+                                Some(entries) => entries,
+                                None => break blocking_timeout_reply(probe),
+                            };
                             drop(entries);
                             gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
                             entries = store.entries.lock().unwrap();
@@ -2273,7 +2301,6 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             }
         } else if command[0].eq_ignore_ascii_case(b"XREADGROUP") {
             let probe = client.disconnect_probe()?;
-            let _blocking = client.begin_block();
             stream_groups::blocking_read(&command, &store, &probe)?
         } else if command[0].eq_ignore_ascii_case(b"BLPOP")
             || command[0].eq_ignore_ascii_case(b"BRPOP")
@@ -2286,7 +2313,6 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             || command[0].eq_ignore_ascii_case(b"XREAD")
         {
             let probe = client.disconnect_probe()?;
-            let _blocking = client.begin_block();
             let mut response = execute_command(&command, &store, true, Some(&probe));
             record_write(&store, &command, &response);
             if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
@@ -2502,6 +2528,7 @@ fn main() -> io::Result<()> {
     let store: Store = Arc::new(SharedStore {
         entries: Mutex::new(entries.into()),
         changed: Condvar::new(),
+        waiters: waiters::Queues::default(),
         command_gate: Mutex::new(()),
         snapshot_path,
         aof_path,

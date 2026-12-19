@@ -583,6 +583,8 @@ pub fn blocking_read(
         .block
         .filter(|duration| !duration.is_zero())
         .and_then(|duration| Instant::now().checked_add(duration));
+    let blocking = options.block.is_some() && options.ids.iter().all(Option::is_none);
+    let mut waiter = crate::waiters::Waiter::new(store, Some(probe));
     loop {
         if probe.disconnected() {
             return Ok(b"*-1\r\n".to_vec());
@@ -591,13 +593,21 @@ pub fn blocking_read(
         if probe.killed() {
             return Ok(b"*-1\r\n".to_vec());
         }
-        let response = crate::execute_checked(command, store, false);
-        crate::save_and_publish(store)?;
-        if response != b"*-1\r\n"
-            || options.block.is_none()
-            || options.ids.iter().any(Option::is_some)
-        {
-            return Ok(response);
+        if waiter.cancelled(deadline) {
+            return Ok(crate::blocking_timeout_reply(Some(probe)));
+        }
+        if !blocking || group_has_turn(&options, store, &waiter) {
+            let response = crate::execute_checked(command, store, false);
+            crate::save_and_publish(store)?;
+            if response != b"*-1\r\n" || !blocking {
+                return Ok(response);
+            }
+        }
+        if !waiter.waiting() {
+            let group = std::sync::Arc::from(options.group);
+            waiter.park(options.keys, |_| {
+                crate::waiters::Interest::Group(std::sync::Arc::clone(&group))
+            });
         }
         let entries = store.entries.lock().unwrap();
         drop(gate);
@@ -606,6 +616,39 @@ pub fn blocking_read(
         };
         drop(entries);
     }
+}
+
+fn group_has_turn(
+    options: &ReadOptions<'_>,
+    store: &Store,
+    waiter: &crate::waiters::Waiter<'_>,
+) -> bool {
+    let entries = store.entries.lock().unwrap();
+    let now = Instant::now();
+    let mut older_reader = false;
+    for key in options.keys {
+        // Leave validation and its error precedence to read_once.
+        let Some(Entry {
+            value: Value::Stream(stream),
+            ..
+        }) = entries.get(key).filter(|entry| entry.is_live_at(now))
+        else {
+            return true;
+        };
+        let Some(group) = stream.groups.get(options.group) else {
+            return true;
+        };
+        if stream
+            .entries
+            .last()
+            .is_some_and(|entry| entry.id > group.last_delivered)
+        {
+            older_reader |= !waiter.has_turn(key, |interest| {
+                matches!(interest, crate::waiters::Interest::Group(name) if name.as_ref() == options.group)
+            });
+        }
+    }
+    !older_reader
 }
 
 fn acknowledge(c: &[Vec<u8>], store: &Store) -> Result<Vec<u8>> {

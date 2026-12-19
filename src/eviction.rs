@@ -148,7 +148,7 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let mut report = String::new();
     // Redis emits clients, memory, persistence, stats, then keyspace.
     if wanted(b"clients") {
-        report.push_str(&store.clients.info());
+        report.push_str(&store.clients.info(store.client_registry.blocked_count()));
     }
     if wanted(b"memory") {
         let settings = store.eviction.settings();

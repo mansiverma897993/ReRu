@@ -57,10 +57,14 @@ within those entries remain unsupported.
 the popped members in left or right pop order. `BLMOVE` and `BRPOPLPUSH` move
 one element atomically and block on a missing source. Timeout `0` waits
 indefinitely outside transactions; inside MULTI/EXEC these commands return
-immediately. Waiting clients do not yet have Redis's FIFO ordering guarantee.
+immediately. Blocking list operations share a FIFO queue per key. The oldest
+eligible waiter gets the first turn, including when clients use different
+blocking commands on the same key.
 `ZMPOP`, `BZMPOP`, `BZPOPMIN`, and `BZPOPMAX` similarly choose the first
 nonempty sorted-set key, pop in score order, and delete an emptied key.
-Blocking forms wait for another write and return immediately inside MULTI/EXEC.
+Blocking forms share FIFO ordering per sorted-set key and return immediately
+inside MULTI/EXEC. Waiters leave the queue on completion, timeout, disconnect,
+or `CLIENT UNBLOCK`. `INFO clients` includes the current `blocked_clients` count.
 A type change on a watched key does not wake a blocked list or XREAD client;
 only a value of the expected type does. Once data is available, the scan still
 reports WRONGTYPE when an earlier key in the list has another type, and XREAD
@@ -480,8 +484,9 @@ Trimming does not advance the maximum explicitly deleted ID.
 
 Group writes participate in transactions, WATCH, memory limits, snapshots, AOF
 and ReRu replication. BLOCK is ignored inside EXEC. Competing consumers receive
-distinct new entries. Closed blocking clients do not claim subsequent entries;
-FIFO waiter order remains pending. Group delivery is a mutation and is rejected
+distinct new entries in FIFO order per stream and group. Blocking XREAD
+readers get their turn when an entry follows their requested ID, and each
+eligible reader can receive the same entry. Group delivery is a mutation and is rejected
 on read-only replicas.
 New stream snapshot metadata preserves groups, ownership, retry counts and
 consumer/delivery timestamps. Old snapshots load without groups and approximate
@@ -841,7 +846,7 @@ Behavior references: [cluster specification](https://redis.io/docs/latest/operat
 Additional sorted-set and bitmap commands, geo indexing, newer stream features,
 sharded Pub/Sub, scripting, broader command options, full Redis RDB/AOF, PSYNC,
 multi-user ACLs, TLS, RESP3, dynamic cluster/failover, Redis-exact eviction internals, bounded resource usage and performance engineering
-remain. Blocking clients do not yet receive Redis's FIFO waiter guarantees.
+remain.
 Redis RDB hash-field expiry and broader hash, list and set command options are
 also pending.
 

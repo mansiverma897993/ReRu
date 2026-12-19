@@ -102,6 +102,7 @@ authentication settings, and the pub/sub hub.
 | `expiry.rs` | Deadline index and the background expiry thread |
 | `eviction.rs` | Logical memory estimate and the ten eviction policies |
 | `clients.rs` | Connection limit permits, counters and blocked-client disconnect probe |
+| `waiters.rs` | Per-key FIFO registration and cleanup for blocked commands under the command gate |
 | `pubsub.rs` | Channel and pattern subscriptions, delivery hub |
 | `persistence.rs` | ReRu snapshot format (save, load, frames) |
 | `aof.rs` | Append-only file: replay, append, background rewrite |
