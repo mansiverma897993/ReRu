@@ -132,8 +132,11 @@ git switch your-branch
 cargo bench --locked --bench core -- --baseline main
 ```
 
-Use the same machine and benchmark options for both runs. Criterion prints a
-time interval per command and a percentage change against the saved baseline.
+Use the same machine and benchmark options for both runs, and wait for other
+builds and tests to finish before measuring. On Linux, running both commands
+with the same CPU affinity (for example, `taskset -c 3 cargo bench ...`) can
+reduce scheduling variance. Criterion prints a time interval per command and
+a percentage change against the saved baseline.
 A lower time is faster. Repeat the runs if the intervals overlap or the
 reported change varies between runs. Results are saved under
 `target/criterion` by default. These measurements describe serial loopback

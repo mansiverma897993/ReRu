@@ -6,7 +6,7 @@ mod client;
 mod common;
 use client::{array, integer, ok, queued, Client, Reply};
 use common::Server;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 fn bulk(value: &[u8]) -> Reply {
     Reply::Bulk(Some(value.to_vec()))
@@ -60,14 +60,6 @@ fn wait(mut predicate: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-fn path() -> std::path::PathBuf {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("reru-groups-{}-{n}", std::process::id()))
-}
-
 #[test]
 fn lifecycle_binary_names_key_ttl_and_errors_are_atomic() {
     let server = Server::start();
@@ -374,7 +366,7 @@ fn multistream_validation_memory_rollback_and_watches_cover_pending_metadata() {
 #[test]
 fn snapshots_aof_and_rewrite_preserve_groups_deleted_pending_and_empty_streams() {
     for mode in ["--snapshot", "--appendonly"] {
-        let path = path();
+        let path = common::temp_path("reru-groups", "");
         let filename = path.to_str().unwrap();
         {
             let server = Server::start_with(&[mode, filename]);
@@ -525,7 +517,7 @@ fn stream_diagnostics_include_pending_owners_limits_and_deleted_metadata() {
 #[test]
 fn reset_ids_and_trimmed_pending_entries_survive_persistence_and_rewrite() {
     for mode in ["--snapshot", "--appendonly"] {
-        let path = path();
+        let path = common::temp_path("reru-groups", "");
         let filename = path.to_str().unwrap();
         {
             let server = Server::start_with(&[mode, filename]);
