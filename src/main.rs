@@ -98,6 +98,7 @@ struct SharedStore {
     command_gate: Mutex<()>,
     snapshot_path: Option<PathBuf>,
     aof_path: Option<PathBuf>,
+    aof_state: aof::State,
     aof_rewrite: aof::Rewrite,
     auth: auth::Settings,
     rdb: rdb::Persistence,
@@ -393,6 +394,9 @@ fn record_write(store: &Store, command: &[Vec<u8>], response: &[u8]) {
 // The caller holds command_gate. Bounded writes under noeviction and volatile
 // policies are staged so an OOM cannot leave partial data or invalidate WATCH.
 fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> Vec<u8> {
+    if let Some(response) = aof_write_gate(command, store) {
+        return response;
+    }
     let settings = store.eviction.settings();
     if !is_mutating(command)
         || settings.maxmemory == 0
@@ -450,8 +454,27 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
     response
 }
 
-fn misconf(error: &io::Error) -> Vec<u8> {
-    format!("-MISCONF Errors persisting the dataset: {error}\r\n").into_bytes()
+pub(crate) fn misconf(error: &io::Error) -> Vec<u8> {
+    let message: String = error
+        .to_string()
+        .chars()
+        .map(|character| match character {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect();
+    format!("-MISCONF Errors persisting the dataset: {message}\r\n").into_bytes()
+}
+
+fn aof_write_gate(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
+    let path = store.aof_path.as_ref()?;
+    if !is_mutating(command) && !hyperloglog::may_update_cache(command) {
+        return None;
+    }
+    aof::admit(path, &store.aof_state)
+        .err()
+        .as_ref()
+        .map(misconf)
 }
 
 fn save_and_publish(store: &Store) -> io::Result<()> {
@@ -472,7 +495,12 @@ fn save_and_publish(store: &Store) -> io::Result<()> {
     }
     let result = (|| {
         if let Some(path) = &store.aof_path {
-            aof::append(path, &changed_keys, &store.entries.lock().unwrap())?;
+            aof::append(
+                path,
+                &changed_keys,
+                &store.entries.lock().unwrap(),
+                &store.aof_state,
+            )?;
         }
         if let Some(path) = &store.snapshot_path {
             let bytes = persistence::encode(&store.entries.lock().unwrap())?;
@@ -1012,6 +1040,11 @@ fn zpop_command(
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
+        if blocking && allow_blocking {
+            if let Some(response) = aof_write_gate(command, store) {
+                return response;
+            }
+        }
         let mut entries = store.entries.lock().unwrap();
         if let Some(response) = try_zpop(&mut entries, &options, store, recheck) {
             return response;
@@ -1071,6 +1104,11 @@ fn blocking_move(
         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
+        }
+        if allow_blocking {
+            if let Some(response) = aof_write_gate(command, store) {
+                return response;
+            }
         }
         let mut entries = store.entries.lock().unwrap();
         remove_expired(&mut entries, &command[1]);
@@ -1555,6 +1593,9 @@ fn execute_command(
                         if client_killed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
+                        if let Some(response) = aof_write_gate(command, store) {
+                            break response;
+                        }
                         let mut entries = store.entries.lock().unwrap();
                         if let Some(response) = try_blocking_pop(
                             &mut entries,
@@ -1599,6 +1640,11 @@ fn execute_command(
                         (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
                     if client_killed(probe) {
                         break b"*-1\r\n".to_vec();
+                    }
+                    if blocking && allow_blocking {
+                        if let Some(response) = aof_write_gate(command, store) {
+                            break response;
+                        }
                     }
                     let mut entries = store.entries.lock().unwrap();
                     if let Some(response) = try_multi_pop(&mut entries, &options, store, recheck) {
@@ -2177,73 +2223,87 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     } else if changed {
                         b"*-1\r\n".to_vec()
                     } else {
-                        let mut response = if reply_enabled {
-                            format!("*{}\r\n", queued.len()).into_bytes()
-                        } else {
-                            Vec::new()
-                        };
-                        transaction_reply = true;
-                        let writes = queued.iter().any(|command| {
-                            is_mutating(command) || hyperloglog::may_update_cache(command)
+                        let gated_command = queued.iter().find(|queued_command| {
+                            is_mutating(queued_command)
+                                || hyperloglog::may_update_cache(queued_command)
                         });
-                        let subscribes = queued
-                            .iter()
-                            .any(|command| pubsub::is_subscription_command(command));
-                        let holds = subscribes || subscription.active();
-                        if holds {
-                            subscription.hold();
-                        }
-                        for queued_command in queued {
-                            let result = if queued_command[0].eq_ignore_ascii_case(b"AUTH") {
-                                store.auth.authenticate(&queued_command, &mut authenticated)
-                            } else if pubsub::is_subscription_command(&queued_command) {
-                                subscription.change_frame(&queued_command)?
-                            } else if queued_command[0].eq_ignore_ascii_case(b"PING")
-                                && subscription.active()
-                            {
-                                if queued_command.len() > 2 {
-                                    protocol::error("wrong number of arguments for 'ping' command")
-                                } else {
-                                    let payload =
-                                        queued_command.get(1).map_or(b"".as_slice(), Vec::as_slice);
-                                    let mut reply = b"*2\r\n".to_vec();
-                                    reply.extend(protocol::bulk(b"pong"));
-                                    reply.extend(protocol::bulk(payload));
-                                    reply
-                                }
-                            } else if let Some(response) = session.execute(
-                                &queued_command,
-                                &store,
-                                &client,
-                                &mut authenticated,
-                            ) {
-                                response
+                        if let Some(response) = gated_command
+                            .and_then(|queued_command| aof_write_gate(queued_command, &store))
+                        {
+                            transaction_reply = true;
+                            response
+                        } else {
+                            let mut response = if reply_enabled {
+                                format!("*{}\r\n", queued.len()).into_bytes()
                             } else {
-                                execute_checked(&queued_command, &store, false)
+                                Vec::new()
                             };
-                            if session.reply_for(
-                                connection::Session::is_reply_action(&queued_command),
-                                !session.replies_off(),
-                            ) {
-                                response.extend(result);
+                            transaction_reply = true;
+                            let writes = queued.iter().any(|command| {
+                                is_mutating(command) || hyperloglog::may_update_cache(command)
+                            });
+                            let subscribes = queued
+                                .iter()
+                                .any(|command| pubsub::is_subscription_command(command));
+                            let holds = subscribes || subscription.active();
+                            if holds {
+                                subscription.hold();
                             }
-                        }
-                        if writes {
-                            if let Err(error) = save_and_publish(&store) {
-                                response = misconf(&error);
+                            for queued_command in queued {
+                                let result = if queued_command[0].eq_ignore_ascii_case(b"AUTH") {
+                                    store.auth.authenticate(&queued_command, &mut authenticated)
+                                } else if pubsub::is_subscription_command(&queued_command) {
+                                    subscription.change_frame(&queued_command)?
+                                } else if queued_command[0].eq_ignore_ascii_case(b"PING")
+                                    && subscription.active()
+                                {
+                                    if queued_command.len() > 2 {
+                                        protocol::error(
+                                            "wrong number of arguments for 'ping' command",
+                                        )
+                                    } else {
+                                        let payload = queued_command
+                                            .get(1)
+                                            .map_or(b"".as_slice(), Vec::as_slice);
+                                        let mut reply = b"*2\r\n".to_vec();
+                                        reply.extend(protocol::bulk(b"pong"));
+                                        reply.extend(protocol::bulk(payload));
+                                        reply
+                                    }
+                                } else if let Some(response) = session.execute(
+                                    &queued_command,
+                                    &store,
+                                    &client,
+                                    &mut authenticated,
+                                ) {
+                                    response
+                                } else {
+                                    execute_checked(&queued_command, &store, false)
+                                };
+                                if session.reply_for(
+                                    connection::Session::is_reply_action(&queued_command),
+                                    !session.replies_off(),
+                                ) {
+                                    response.extend(result);
+                                }
                             }
-                        }
-                        if subscribes {
-                            // Write the reply while the gate is held so a
-                            // delivery cannot overtake it; the budget drops a
-                            // stalled client instead of freezing the server.
-                            if !response.is_empty() {
-                                subscription.write_transaction(&response)?;
+                            if writes {
+                                if let Err(error) = save_and_publish(&store) {
+                                    response = misconf(&error);
+                                }
                             }
-                            replied_early = true;
+                            if subscribes {
+                                // Write the reply while the gate is held so a
+                                // delivery cannot overtake it; the budget drops a
+                                // stalled client instead of freezing the server.
+                                if !response.is_empty() {
+                                    subscription.write_transaction(&response)?;
+                                }
+                                replied_early = true;
+                            }
+                            release_subscriptions = holds;
+                            response
                         }
-                        release_subscriptions = holds;
-                        response
                     }
                 }
             } else {
@@ -2287,9 +2347,19 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         {
             let probe = client.disconnect_probe()?;
             let _blocking = client.begin_block();
-            let mut response = execute_command(&command, &store, true, Some(&probe));
+            let admission_error =
+                if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
+                    let _gate = store.command_gate.lock().unwrap();
+                    aof_write_gate(&command, &store)
+                } else {
+                    None
+                };
+            let mut response = admission_error
+                .unwrap_or_else(|| execute_command(&command, &store, true, Some(&probe)));
             record_write(&store, &command, &response);
-            if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
+            if (is_mutating(&command) || hyperloglog::may_update_cache(&command))
+                && !response.starts_with(b"-MISCONF ")
+            {
                 let _gate = store.command_gate.lock().unwrap();
                 if let Err(error) = save_and_publish(&store) {
                     response = misconf(&error);
@@ -2312,7 +2382,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                         execute_checked(&command, &store, true)
                     }
                 });
-            if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
+            if (is_mutating(&command) || hyperloglog::may_update_cache(&command))
+                && !response.starts_with(b"-MISCONF ")
+            {
                 if let Err(error) = save_and_publish(&store) {
                     response = misconf(&error);
                 }
@@ -2516,6 +2588,7 @@ fn main() -> io::Result<()> {
         latency: latency::Monitor::default(),
         slowlog: slowlog::SlowLog::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
+        aof_state: aof::State::default(),
         client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),
         auth: auth::Settings::new(requirepass),

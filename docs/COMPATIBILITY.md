@@ -218,6 +218,50 @@ A dataset larger than 512 MiB cannot be snapshotted and returns MISCONF. A faile
 `-MISCONF`, and keeps the connection open. Snapshot key counts are bounded by
 the payload size instead of a fixed 1,000,000-key cap.
 
+### AOF append failures
+
+The AOF health state tracks the byte offset at the end of the last fully synced
+`MULTI`/`EXEC` batch. An append, open, metadata, write, sync, or repair error
+marks the file `repairable`; a file shorter than that offset is marked
+`needs_rewrite` because an acknowledged prefix may be missing. Dataset writes
+are admitted before mutation. While admission fails they return `MISCONF` and
+leave the attempted write unchanged; reads remain available. A failed command
+whose append fails after mutation remains visible in memory, and its changed
+keys are re-queued. Consequently, a `MISCONF` command may be persisted by a
+later successful append or rewrite.
+
+On the next write admission in `repairable`, ReRu truncates to the saved offset,
+syncs, and verifies the exact file length before resuming writes. A failed
+repair keeps writes blocked. In `needs_rewrite`, writes remain blocked until a
+successful `BGREWRITEAOF` or restart replay establishes a new boundary; restart
+cannot restore an acknowledged prefix that was physically lost. `EXEC` is
+refused as a whole if admission fails before execution. If its append fails
+after execution, the in-memory transaction remains visible and its keys are
+re-queued. Active expiry pauses while the AOF is failed, while reads still hide
+expired values. `PFCOUNT` is gated because it may update the HyperLogLog cache.
+
+`INFO persistence` retains the existing AOF fields and adds
+`aof_last_write_status` (`ok` or `err`), `aof_write_state` (`ok`, `repairable`,
+or `needs_rewrite`), `aof_last_synced_size`, `aof_write_failures`, and
+`aof_last_write_error`. The error field replaces carriage returns and newlines
+with spaces.
+
+Debug builds can read `RERU_AOF_FAULTS` once at startup for deterministic
+testing: `short_write=N`, `sync=N`, and `truncate=K` can be combined with
+commas. Invalid names and numbers are ignored. The hook is not compiled into
+release builds and adds no dependency.
+
+Each append commits in two phases: ReRu writes and syncs the transaction body,
+then writes and syncs its closing `EXEC` marker. If syncing the body fails and
+truncation also fails, restart replay discards the unterminated `MULTI` batch
+and keeps the previously synced prefix, including its TTLs. The remaining
+limitation is a failure of only the final `EXEC` sync combined with failed
+truncation: the complete batch may still replay because the single-file format
+has no checksums to distinguish it from a committed batch. This recovery
+behavior is ReRu-specific; Redis's AOF recovery and multi-part format differ.
+See
+[Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
+
 ## Memory limit and eviction
 
 `--maxmemory SIZE` accepts bytes or `k`/`kb`, `m`/`mb`, and `g`/`gb` suffixes.
@@ -554,8 +598,8 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   for a full sync. Replicas configured with `--snapshot` still write a complete
   local snapshot for each update. Redis PSYNC, partial resynchronization,
   acknowledgments, WAIT and failover are not implemented.
-- Persistence errors do not roll back the in-memory command. Disk failure
-  recovery and configurable durability policy need further work.
+- Snapshot and replication persistence errors do not roll back the in-memory
+  command. AOF append failure and recovery behavior is described above.
 
 ### AOF compaction
 
@@ -582,6 +626,10 @@ need performance and crash-fault testing.
 `INFO persistence` adds `aof_enabled`, `aof_rewrite_in_progress`,
 `aof_last_bgrewrite_status`, `aof_rewrites` (successful rewrites since startup),
 `aof_current_size`, and `aof_base_size` (size at startup or last successful rewrite).
+It also reports `aof_last_write_status`, `aof_write_state`,
+`aof_last_synced_size`, `aof_write_failures`, and the sanitized
+`aof_last_write_error`; see [AOF append failures](#aof-append-failures) for
+state transitions and recovery.
 `CONFIG GET appendonly` and `CONFIG GET appendfsync` report the startup mode and
 fixed `always` fsync policy; changing these through CONFIG SET is unsupported.
 
