@@ -193,6 +193,52 @@ fn config_get_set_changes_memory_policy_at_runtime() {
 }
 
 #[test]
+fn config_get_returns_actual_server_bind_address_and_port() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(
+        client.call(&[b"CONFIG", b"GET", b"PORT"]),
+        array(vec![
+            bulk(b"port"),
+            bulk(server.port.to_string().as_bytes())
+        ])
+    );
+
+    assert_eq!(
+        client.call(&[b"CONFIG", b"GET", b"bind"]),
+        array(vec![bulk(b"bind"), bulk(b"127.0.0.1")])
+    );
+    assert_eq!(
+        client.call(&[b"CONFIG", b"GET", b"p*"]),
+        array(vec![
+            bulk(b"port"),
+            bulk(server.port.to_string().as_bytes()),
+        ])
+    );
+
+    let response = client.call(&[b"CONFIG", b"GET", b"*"]);
+
+    assert!(matches!(response, Reply::Array(Some(ref values))
+        if values.windows(2).any(|pair|
+            pair == [bulk(b"port"), bulk(server.port.to_string().as_bytes())]
+        )
+        && values.windows(2).any(|pair|
+            pair == [bulk(b"bind"), bulk(b"127.0.0.1")]
+        )
+    ));
+
+    assert!(matches!(
+        client.call(&[b"CONFIG", b"SET", b"port", b"7000"]),
+        Reply::Error(_)
+    ));
+
+    assert!(matches!(
+        client.call(&[b"CONFIG", b"SET", b"bind", b"0.0.0.0"]),
+        Reply::Error(_)
+    ));
+}
+
+#[test]
 fn volatile_policies_only_evict_keys_with_ttl_and_roll_back_when_none_remain() {
     for policy in [
         "volatile-lru",
