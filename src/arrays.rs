@@ -515,7 +515,9 @@ fn read(action: Action, array: &SparseArray, exists: bool, single: bool) -> Vec<
                             b"EXACT" => value == pattern,
                             b"MATCH" => {
                                 pattern.is_empty()
-                                    || value.windows(pattern.len()).any(|part| part == pattern)
+                                    || value
+                                        .windows(pattern.len())
+                                        .any(|part| part == pattern.as_ref())
                             }
                             _ => glob_matches(&pattern, &value),
                         }

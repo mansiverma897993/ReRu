@@ -20,6 +20,8 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added a Criterion benchmark suite for seven core commands over RESP, with a
+  CI smoke run and instructions for comparing branches.
 - Added sparse arrays and the `AR*` command family, including independent
   insertion cursors, ring resizing, ranges, predicates and aggregates. Arrays
   participate in snapshots, AOF rewrite/reload, replication and Cluster

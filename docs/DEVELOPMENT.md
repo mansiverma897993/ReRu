@@ -106,6 +106,43 @@ make redis-stop
 See [`docs/INTEROP_TESTING.md`](INTEROP_TESTING.md) for the RDB and AOF file
 exchange scripts.
 
+## Core command benchmarks
+
+Run the benchmarks from the repository root with a stable Rust toolchain.
+
+```sh
+cargo bench --locked --bench core
+```
+
+The suite starts an optimized ReRu process on a loopback port and measures
+one RESP request and reply at a time over a reused TCP connection.
+`SET` overwrites a 64-byte value and `GET` reads it. The list, sorted set,
+and stream start with 128 entries. `LRANGE` and `ZRANGE` return 32 entries.
+`RPUSH`, `ZADD`, and `XADD` insert one entry per iteration, and the harness
+removes it outside the timed section so collection size stays bounded.
+Server startup, seeding, and reply assertions also run outside the timed sections.
+
+Save a baseline and compare a second branch from the same checkout. Both
+branches need the same benchmark workload and toolchain.
+
+```sh
+git switch main
+cargo bench --locked --bench core -- --save-baseline main
+git switch your-branch
+cargo bench --locked --bench core -- --baseline main
+```
+
+Use the same machine and benchmark options for both runs. Criterion prints a
+time interval per command and a percentage change against the saved baseline.
+A lower time is faster. Repeat the runs if the intervals overlap or the
+reported change varies between runs. Results are saved under
+`target/criterion` by default. These measurements describe serial loopback
+latency, including client encoding and reply parsing.
+[Criterion command-line documentation](https://bheisler.github.io/criterion.rs/book/user_guide/command_line_options.html)
+
+CI runs `cargo bench --locked --bench core -- --test` to exercise every
+benchmark and check its replies. The smoke job has no timing thresholds.
+
 ## Troubleshooting
 
 **`package reru requires rustc 1.88`**
