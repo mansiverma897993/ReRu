@@ -721,6 +721,52 @@ fn failed_aof_gates_exec_and_blocking_pop_before_mutation() {
 }
 
 #[test]
+fn failed_aof_gates_blocking_stream_group_before_delivery() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    {
+        let server = Server::start_with_env(
+            &["--appendonly", filename],
+            &[("RERU_AOF_FAULTS", "short_write=4,truncate=10")],
+        );
+        let mut client = Client::new(&server);
+        assert_eq!(
+            client.call(&[b"XADD", b"stream", b"1-0", b"field", b"value"]),
+            bulk(b"1-0")
+        );
+        assert_eq!(
+            client.call(&[b"XGROUP", b"CREATE", b"stream", b"group", b"0"]),
+            ok()
+        );
+        assert_eq!(client.call(&[b"SET", b"safe", b"prefix"]), ok());
+        assert!(matches!(
+            client.call(&[b"SET", b"failed", b"value"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+
+        assert!(matches!(
+            client.call(&[
+                b"XREADGROUP",
+                b"GROUP",
+                b"group",
+                b"consumer",
+                b"BLOCK",
+                b"0",
+                b"STREAMS",
+                b"stream",
+                b">",
+            ]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        let Reply::Array(Some(pending)) = client.call(&[b"XPENDING", b"stream", b"group"]) else {
+            panic!("expected XPENDING summary")
+        };
+        assert_eq!(pending[0], integer(0));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn shortened_aof_requires_rewrite_before_writes_resume() {
     let path = path();
     let filename = path.to_str().unwrap();
