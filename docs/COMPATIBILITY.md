@@ -7,7 +7,8 @@ tests; it does not certify complete compatibility with Redis.
 
 | Area | Commands | Current scope |
 | --- | --- | --- |
-| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT KILL`, `CLIENT LIST`, `CLIENT REPLY`, `CLIENT UNBLOCK` | RESP2 handshake, optional inline authentication/name, database 0 selection, live connection listing, targeted disconnects, release of blocked clients by ID with the timeout or error reason, reply suppression and context reset |
+| Sparse arrays | `ARSET`, `ARMSET`, `ARGET`, `ARMGET`, `ARDEL`, `ARDELRANGE`, `ARLEN`, `ARCOUNT`, `ARNEXT`, `ARSEEK`, `ARINSERT`, `ARRING`, `ARGETRANGE`, `ARSCAN`, `ARLASTITEMS`, `AROP`, `ARGREP`, `ARINFO` | Binary-safe sparse positions, independent insertion cursor, ring resizing, ranges, scanning, numeric/bitwise aggregates and text predicates |
+| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT HELP`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT KILL`, `CLIENT LIST`, `CLIENT REPLY`, `CLIENT UNBLOCK` | RESP2 handshake, optional inline authentication/name, database 0 selection, live connection listing, targeted disconnects, release of blocked clients by ID with the timeout or error reason, reply suppression and context reset |
 | Strings/cache | `SET`, `GET`, `INCR`, `GETEX`, `GETDEL`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`, `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS` | Binary values; SET NX/XX/GET/EX/PX/EXAT/PXAT/KEEPTTL; GETEX expiry/PERSIST; multi-key access, numeric arithmetic and byte ranges; longest common subsequence with LEN/IDX/MINMATCHLEN/WITHMATCHLEN |
 | Lists | `RPUSH`, `LPUSH`, `LPUSHX`, `RPUSHX`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LINSERT`, `LTRIM`, `LREM`, `LPOS`, `LPOP`, `RPOP`, `RPOPLPUSH`, `LMOVE`, `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `LMPOP`, `BLMPOP` | Multiple elements, negative indexes, edits, moves, position search, single/multi-key blocking pops and moves with timeout |
 | Streams | `XADD`, `XRANGE`, `XREVRANGE`, `XREAD`, `XLEN`, `XDEL`, `XTRIM`, `XGROUP CREATE`, `XGROUP SETID`, `XGROUP DESTROY`, `XGROUP CREATECONSUMER`, `XGROUP DELCONSUMER`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO GROUPS`, `XINFO CONSUMERS`, `XINFO STREAM`, `XSETID` | IDs, ranges, deletion, exact trimming, blocking reads, consumer groups, pending entries, acknowledgement, claiming and diagnostics; XADD NOMKSTREAM/MAXLEN/MINID. XRANGE with COUNT 0 or a negative count returns a null array for an existing stream and an empty array for a missing key; XREAD/XREADGROUP treat COUNT 0 or a negative count as unlimited |
@@ -44,7 +45,7 @@ entries, and `COMMAND COUNT` counts those entries. Redis documents
 [`COMMAND COUNT`](https://redis.io/docs/latest/commands/command-count/), and
 [`COMMAND INFO`](https://redis.io/docs/latest/commands/command-info/).
 
-ReRu lists **252 commands and subcommands**. Of these, **246 match (53.6%)** the
+ReRu lists **270 commands and subcommands**. Of these, **264 match (57.5%)** the
 459 entries in the pinned Redis 8.10.2 command JSON inventory. The other six
 are vector commands absent from that inventory. This measures command names.
 Run
@@ -56,15 +57,45 @@ within those entries remain unsupported.
 the popped members in left or right pop order. `BLMOVE` and `BRPOPLPUSH` move
 one element atomically and block on a missing source. Timeout `0` waits
 indefinitely outside transactions; inside MULTI/EXEC these commands return
-immediately. Waiting clients do not yet have Redis's FIFO ordering guarantee.
+immediately. Blocking list operations share a FIFO queue per key. The oldest
+eligible waiter gets the first turn, including when clients use different
+blocking commands on the same key.
 `ZMPOP`, `BZMPOP`, `BZPOPMIN`, and `BZPOPMAX` similarly choose the first
 nonempty sorted-set key, pop in score order, and delete an emptied key.
-Blocking forms wait for another write and return immediately inside MULTI/EXEC.
+Blocking forms share FIFO ordering per sorted-set key and return immediately
+inside MULTI/EXEC. Waiters leave the queue on completion, timeout, disconnect,
+or `CLIENT UNBLOCK`. `INFO clients` includes the current `blocked_clients` count.
 A type change on a watched key does not wake a blocked list or XREAD client;
 only a value of the expected type does. Once data is available, the scan still
 reports WRONGTYPE when an earlier key in the list has another type, and XREAD
 reports it when any stream has another type. An existing wrong type errors on
 the first call.
+
+Sparse arrays store only occupied binary-safe positions. `ARLEN` follows the
+highest occupied index, `ARCOUNT` counts occupied positions, and `ARNEXT`
+tracks an independent cursor. `ARSET` and `ARMSET` do not move that cursor.
+Indices from 0 through 2^64-2 are supported, and `ARSEEK` accepts 2^64-1 to
+exhaust insertion. Large unsigned reply values use bulk strings as in Redis.
+Range endpoints are inclusive, and reversed endpoints reverse read order.
+`ARGETRANGE` rejects more than 1,000,000 positions. `ARSCAN` visits occupied
+positions with optional `LIMIT`. Rings rotate and resize occupied positions
+without allocating holes. Removing the last element removes its key.
+
+`AROP` supports `SUM`, `MIN`, `MAX`, `AND`, `OR`, `XOR`, `MATCH` and `USED`.
+Numeric conversion skips strings of 5120 bytes or more, matching Redis.
+`ARGREP` supports `EXACT`, substring `MATCH`, `GLOB`, `AND`/`OR`, `NOCASE`,
+`LIMIT` and `WITHVALUES`. The `RE` predicate explicitly errors, pending a
+regular-expression implementation and dependency decision. `ARINFO` reports
+Redis's count, length and cursor fields. Its allocation fields use logical
+per-position accounting (`slice-size` 1), and differ from Redis's
+adaptive slice directory. `ARINFO FULL` explicitly errors.
+
+Arrays participate in key TTL, COPY/RENAME, WATCH/MULTI, noeviction rollback,
+ReRu snapshots and AOF rewrite/reload, replica updates and Cluster migration.
+Redis RDB array encoding (type 28) is explicitly rejected on import, RESTORE,
+DUMP and SAVE/BGSAVE. This implementation does not claim array RDB
+interoperability. `tests/arrays.rs` covers exact RESP and lifecycle behavior,
+with Redis 8.10.2 differential checks enabled by `RERU_REDIS_REFERENCE_PORT`.
 
 Geo search scans the sorted set, then filters and sorts candidates. This is
 slower than Redis's geohash-area query for large datasets. Coordinates are
@@ -497,8 +528,9 @@ Trimming does not advance the maximum explicitly deleted ID.
 
 Group writes participate in transactions, WATCH, memory limits, snapshots, AOF
 and ReRu replication. BLOCK is ignored inside EXEC. Competing consumers receive
-distinct new entries. Closed blocking clients do not claim subsequent entries;
-FIFO waiter order remains pending. Group delivery is a mutation and is rejected
+distinct new entries in FIFO order per stream and group. Blocking XREAD
+readers get their turn when an entry follows their requested ID, and each
+eligible reader can receive the same entry. Group delivery is a mutation and is rejected
 on read-only replicas.
 New stream snapshot metadata preserves groups, ownership, retry counts and
 consumer/delivery timestamps. Old snapshots load without groups and approximate
@@ -630,6 +662,11 @@ not implement yet. AUTH default password and SETNAME options are
 supported. All options are validated before authentication/name changes; failed
 credentials preserve an existing authenticated session. `HELLO 3` returns NOPROTO
 without changing authentication or the protocol. RESP3 remains unimplemented.
+
+`CLIENT HELP` returns a RESP2 array of help strings for the connection
+subcommands supported by ReRu. It documents the legacy address and filter
+forms of `CLIENT KILL`, including combinable ID, ADDR and SKIPME filters,
+and the supported `CLIENT LIST` ID and TYPE filters.
 
 `CLIENT ID` identifies the socket until disconnect, including across RESET.
 GETNAME returns nil when unnamed; SETNAME with an empty value clears the name.
@@ -857,7 +894,7 @@ Behavior references: [cluster specification](https://redis.io/docs/latest/operat
 Additional sorted-set and bitmap commands, geo indexing, newer stream features,
 sharded Pub/Sub, scripting, broader command options, full Redis RDB/AOF, PSYNC,
 multi-user ACLs, TLS, RESP3, dynamic cluster/failover, Redis-exact eviction internals, bounded resource usage and performance engineering
-remain. Blocking clients do not yet receive Redis's FIFO waiter guarantees.
+remain.
 Redis RDB hash-field expiry and broader hash, list and set command options are
 also pending.
 

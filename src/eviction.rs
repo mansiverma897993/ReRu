@@ -148,7 +148,7 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let mut report = String::new();
     // Redis emits clients, memory, persistence, stats, then keyspace.
     if wanted(b"clients") {
-        report.push_str(&store.clients.info());
+        report.push_str(&store.clients.info(store.client_registry.blocked_count()));
     }
     if wanted(b"memory") {
         let settings = store.eviction.settings();
@@ -689,6 +689,7 @@ pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
             .map(|(member, _)| member.len() * 2 + 40)
             .sum(),
         Value::VectorSet(set) => set.estimated_bytes(),
+        Value::Array(array) => array.estimated_bytes(),
     };
     entry_bytes_with_content(key, content)
 }

@@ -11,6 +11,86 @@ use std::process::Command;
 const FIRST_ID: &str = "1111111111111111111111111111111111111111";
 
 #[test]
+fn sparse_array_migration_preserves_cursor_and_ttl() {
+    let first_state = common::temp_path("reru-array-cluster-first", ".state");
+    let second_state = common::temp_path("reru-array-cluster-second", ".state");
+    let (a, b) = configured_pair(
+        &["--cluster-state", first_state.to_str().unwrap()],
+        &["--cluster-state", second_state.to_str().unwrap()],
+    );
+    let mut source = Client::new(&a);
+    let mut target = Client::new(&b);
+    let key = b"{bar}array\0";
+    assert_eq!(
+        source.call(&[b"ARSET", key, b"4294967296", b"value\0"]),
+        integer(1)
+    );
+    assert_eq!(source.call(&[b"ARSEEK", key, b"99"]), integer(1));
+    assert_eq!(source.call(&[b"PEXPIRE", key, b"60000"]), integer(1));
+    assert_eq!(
+        source.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"MIGRATING",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(
+        target.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"IMPORTING",
+            FIRST_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(
+        source.call(&[
+            b"MIGRATE",
+            b"127.0.0.1",
+            b.port.to_string().as_bytes(),
+            key,
+            b"0",
+            b"2000"
+        ]),
+        ok()
+    );
+    assert_eq!(
+        source.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"NODE",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(
+        target.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"NODE",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(target.call(&[b"ARNEXT", key]), integer(99));
+    assert_eq!(
+        target.call(&[b"ARGET", key, b"4294967296"]),
+        Reply::Bulk(Some(b"value\0".to_vec()))
+    );
+    assert!(matches!(target.call(&[b"PTTL",key]),Reply::Integer(value) if value>0 && value<=60000));
+    drop(a);
+    drop(b);
+    std::fs::remove_file(first_state).unwrap();
+    std::fs::remove_file(second_state).unwrap();
+}
+
+#[test]
 fn legacy_geo_store_routes_source_and_destination_keys() {
     let (a, _b) = pair();
     let mut c = Client::new(&a);
@@ -46,6 +126,13 @@ fn free_port() -> u16 {
 }
 
 fn pair() -> (common::Server, common::Server) {
+    configured_pair(&[], &[])
+}
+
+fn configured_pair(
+    first_extra: &[&str],
+    second_extra: &[&str],
+) -> (common::Server, common::Server) {
     let first_port = free_port();
     let mut second_port = free_port();
     while first_port == second_port {
@@ -53,22 +140,34 @@ fn pair() -> (common::Server, common::Server) {
     }
     let first = format!("{FIRST_ID}@127.0.0.1:{first_port}@0-8191");
     let second = format!("{SECOND_ID}@127.0.0.1:{second_port}@8192-16383");
-    let a = common::Server::start_with(&[
-        "--port",
-        &first_port.to_string(),
-        "--cluster-node",
-        &first,
-        "--cluster-node",
-        &second,
-    ]);
-    let b = common::Server::start_with(&[
-        "--port",
-        &second_port.to_string(),
-        "--cluster-node",
-        &first,
-        "--cluster-node",
-        &second,
-    ]);
+    let a = common::Server::start_with(
+        &[
+            &[
+                "--port",
+                &first_port.to_string(),
+                "--cluster-node",
+                &first,
+                "--cluster-node",
+                &second,
+            ][..],
+            first_extra,
+        ]
+        .concat(),
+    );
+    let b = common::Server::start_with(
+        &[
+            &[
+                "--port",
+                &second_port.to_string(),
+                "--cluster-node",
+                &first,
+                "--cluster-node",
+                &second,
+            ][..],
+            second_extra,
+        ]
+        .concat(),
+    );
     (a, b)
 }
 

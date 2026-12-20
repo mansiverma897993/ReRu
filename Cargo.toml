@@ -14,3 +14,10 @@ exclude = [".github/", "docs/*.pdf"]
 
 [dependencies]
 subtle = "=2.6.1"
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false }
+
+[[bench]]
+name = "core"
+harness = false

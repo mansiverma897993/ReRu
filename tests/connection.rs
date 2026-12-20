@@ -252,6 +252,7 @@ fn command_introspection_reports_dispatch_metadata_and_unknown_names_in_place() 
             (0, 0, 0),
             vec![
                 command_entry(b"client|getname", 2, (0, 0, 0), vec![]),
+                command_entry(b"client|help", 2, (0, 0, 0), vec![]),
                 command_entry(b"client|id", 2, (0, 0, 0), vec![]),
                 command_entry(b"client|info", 2, (0, 0, 0), vec![]),
                 command_entry(b"client|kill", -3, (0, 0, 0), vec![]),
@@ -634,4 +635,63 @@ fn quit_ignores_extra_arguments_and_closes() {
 
     let authenticated = Server::start_with(&["--requirepass", "pw"]);
     send(&authenticated, &command(&[b"QUIT", b"x"]), b"+OK\r\n");
+}
+
+#[test]
+fn client_help_returns_supported_subcommands_and_checks_arity() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+
+    assert_eq!(
+        c.call(&[b"CLIENT", b"HELP"]),
+        array(vec![
+            bulk(b"CLIENT HELP"),
+            bulk(b"CLIENT GETNAME"),
+            bulk(b"CLIENT ID"),
+            bulk(b"CLIENT INFO"),
+            bulk(b"CLIENT KILL <ip:port> | ID <id> | ADDR <ip:port> | SKIPME YES|NO (filters may be combined)"),
+bulk(b"CLIENT LIST [ID <id> [<id> ...] | TYPE NORMAL|MASTER|REPLICA|SLAVE|PUBSUB]"),
+            bulk(b"CLIENT REPLY ON|OFF|SKIP"),
+            bulk(b"CLIENT SETINFO LIB-NAME|LIB-VER <value>"),
+            bulk(b"CLIENT SETNAME <name>"),
+            bulk(b"CLIENT UNBLOCK <client-id> [TIMEOUT|ERROR]"),
+        ])
+    );
+
+    assert_eq!(
+        c.call(&[b"CLIENT", b"HELP", b"extra"]),
+        Reply::Error(b"ERR wrong number of arguments for 'client|help' command".to_vec())
+    );
+}
+
+#[test]
+fn client_help_requires_authentication() {
+    let server = Server::start_with(&["--requirepass", "secret"]);
+    let mut c = Client::new(&server);
+
+    assert_eq!(c.call(&[b"CLIENT", b"HELP"]), noauth());
+    assert_eq!(c.call(&[b"AUTH", b"secret"]), ok());
+    assert!(matches!(
+        c.call(&[b"CLIENT", b"HELP"]),
+        Reply::Array(Some(entries)) if entries.len() == 10
+    ));
+}
+
+#[test]
+fn client_help_queues_and_executes_in_transaction() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+
+    assert_eq!(c.call(&[b"MULTI"]), ok());
+    assert_eq!(c.call(&[b"CLIENT", b"HELP"]), queued());
+
+    let Reply::Array(Some(results)) = c.call(&[b"EXEC"]) else {
+        panic!("expected EXEC array");
+    };
+
+    assert_eq!(results.len(), 1);
+    assert!(matches!(
+        &results[0],
+        Reply::Array(Some(entries)) if entries.len() == 10
+    ));
 }

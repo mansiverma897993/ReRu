@@ -43,6 +43,7 @@ enum Value {
     Set(HashSet<Vec<u8>>),
     SortedSet(sorted_sets::SortedSet),
     VectorSet(vector_sets::VectorSet),
+    Array(arrays::SparseArray),
 }
 ```
 
@@ -90,6 +91,7 @@ authentication settings, and the pub/sub hub.
 | `sorted_sets.rs` | Sorted sets, ranges, and blocking pops |
 | `sorted_sets/algebra.rs` | `ZUNION`, `ZINTER`, `ZDIFF` and store variants |
 | `vector_sets.rs` | Q8/FP32 vector storage and exact `VSIM ... TRUTH` search |
+| `arrays.rs` | Sparse indexed byte strings, cursor/ring insertion, ranges, predicates and aggregates |
 | `bitmaps.rs` | Bit operations and `BITFIELD` |
 | `streams.rs` | Stream storage, IDs, ranges, trimming, entry replies |
 | `stream_groups.rs` | Consumer groups, pending entries, claiming, `XINFO` |
@@ -100,6 +102,7 @@ authentication settings, and the pub/sub hub.
 | `expiry.rs` | Deadline index and the background expiry thread |
 | `eviction.rs` | Logical memory estimate and the ten eviction policies |
 | `clients.rs` | Connection limit permits, counters and blocked-client disconnect probe |
+| `waiters.rs` | Per-key FIFO registration and cleanup for blocked commands under the command gate |
 | `pubsub.rs` | Channel and pattern subscriptions, delivery hub |
 | `persistence.rs` | ReRu snapshot format (save, load, frames) |
 | `aof.rs` | Append-only file: replay, append, background rewrite |
@@ -131,6 +134,33 @@ state. `MIGRATE` sends one ReRu snapshot value to the configured peer; the
 target commits it before replying, and the source deletes only after `+OK`.
 
 ## Persistence and replication pipeline
+
+Arrays use an ordered `BTreeMap<u64, Vec<u8>>` of occupied positions and a
+separate insertion cursor. Holes consume no per-index storage. Logical length
+is the highest occupied index plus one. Indices stop at `u64::MAX - 1`, while
+the cursor may equal `u64::MAX` to represent exhaustion. All write operands
+are validated before mutation. Dense range replies are limited to one million
+positions. Scans, deletions, aggregates and ring resizing visit occupied
+positions rather than allocating the logical array length.
+
+ReRu snapshot tag 11 stores the cursor, occupied count, and sorted pairs of
+big-endian u64 index and length-prefixed binary value. Decoding checks the
+remaining input size, rejects duplicate/exhausted indices and empty array
+keys, and retains the existing snapshot size limit. Replication and Cluster
+migration share this codec. AOF emits `ARSET` for occupied slots followed by
+`ARSEEK` to restore the cursor, including exhaustion. Key TTLs use the existing
+entry deadline. Memory estimates charge payload bytes and sparse entry metadata.
+Array content is estimated as 32 bytes plus 48 bytes and the value length for
+each occupied position, in addition to the usual key-entry overhead.
+Redis RDB array encoding is explicitly unsupported.
+
+`arrays/numeric.rs` implements the extended numeric range used by array
+aggregates with a 64-bit binary significand. Parsing, addition and 17-digit
+reply rounding use integer arithmetic, including decimal and hexadecimal
+inputs, infinities, cancellation and nonzero subnormals. Numeric strings must
+be shorter than Redis's 5120-byte conversion limit. This bounds parsing work
+and keeps aggregate replies independent of the host C floating-point ABI,
+without adding a runtime dependency.
 
 `save_and_publish` is the single write-out point:
 

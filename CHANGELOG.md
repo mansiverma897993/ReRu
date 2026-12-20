@@ -10,12 +10,23 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- Blocked list and sorted-set commands serve eligible clients in per-key FIFO
+  order. Blocking stream reads use the same ordering, with independent wait
+  queues for each consumer group. `INFO clients` reports `blocked_clients`.
 - ReRu replicas receive one initial snapshot, then batches containing only
   changed keys. Primary and replica must both use the new `RERUREP2` format.
 - `SET` under `noeviction` checks growth before writing and avoids cloning the
   dataset. Overwrites that do not grow the dataset also skip the full estimate.
 
 ### Added
+
+- Added a Criterion benchmark suite for seven core commands over RESP, with a
+  CI smoke run and instructions for comparing branches.
+- Added sparse arrays and the `AR*` command family, including independent
+  insertion cursors, ring resizing, ranges, predicates and aggregates. Arrays
+  participate in snapshots, AOF rewrite/reload, replication and Cluster
+  migration. Redis array RDB encoding, regex predicates and `ARINFO FULL`
+  remain explicitly unsupported.
 
 - Added `GEORADIUS`, `GEORADIUSBYMEMBER`, and their `_RO` variants using
   the existing geo search engine, with decorated replies, count/order options,
@@ -221,6 +232,8 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `CLIENT HELP` with RESP2 help strings for supported connection
+  subcommands, including ReRu's supported `KILL` and `LIST` filters.
 - Command latency monitoring with the `latency-monitor-threshold` runtime
   setting and `LATENCY LATEST`, `HISTORY`, and `RESET`. Monitoring is disabled
   by default, blocking wait time is excluded, same-second spikes merge by

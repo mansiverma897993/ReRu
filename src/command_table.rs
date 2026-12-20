@@ -6,6 +6,24 @@ use std::sync::LazyLock;
 const COMMANDS: &[&str] = &[
     "acl|whoami",
     "append",
+    "arcount",
+    "ardel",
+    "ardelrange",
+    "arget",
+    "argetrange",
+    "argrep",
+    "arinfo",
+    "arinsert",
+    "arlastitems",
+    "arlen",
+    "armget",
+    "armset",
+    "arnext",
+    "arop",
+    "arring",
+    "arscan",
+    "arseek",
+    "arset",
     "asking",
     "auth",
     "bgrewriteaof",
@@ -27,6 +45,7 @@ const COMMANDS: &[&str] = &[
     "command|count",
     "command|info",
     "client|getname",
+    "client|help",
     "client|id",
     "client|info",
     "client|kill",
@@ -277,10 +296,11 @@ fn metadata(name: &str) -> Metadata {
         "cluster|setslot" => -4,
         "asking" => 1,
         "migrate" => -6,
-        "command|count" | "client|getname" | "client|id" | "client|info" | "echo" | "select"
-        | "latency|latest" | "get" | "getdel" | "incr" | "decr" | "strlen" | "hgetall" | "hlen"
-        | "hkeys" | "hvals" | "scard" | "smembers" | "type" | "ttl" | "pttl" | "persist"
-        | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime" | "keys" => 2,
+        "command|count" | "client|help" | "client|getname" | "client|id" | "client|info"
+        | "echo" | "select" | "latency|latest" | "get" | "getdel" | "incr" | "decr" | "strlen"
+        | "hgetall" | "hlen" | "hkeys" | "hvals" | "scard" | "smembers" | "type" | "ttl"
+        | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
+        | "keys" => 2,
         "vcard" | "vdim" => 2,
         "vrem" => 3,
         "vemb" => -3,
@@ -352,19 +372,20 @@ fn metadata(name: &str) -> Metadata {
         "publish" => 3,
         "getbit" => 3,
         "llen" => 2,
-        _ => panic!("missing command arity metadata: {name}"),
+        _ => crate::arrays::arity(name.as_bytes())
+            .unwrap_or_else(|| panic!("missing command arity metadata: {name}")),
     };
 
     let (first_key, last_key, key_step) = match name {
         "command" | "command|count" | "command|info" | "acl" | "acl|whoami" | "auth" | "asking"
         | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
-        | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|getname"
-        | "client|id" | "client|info" | "client|kill" | "client|list" | "client|reply"
-        | "client|setinfo" | "client|setname" | "client|unblock" | "config" | "config|get"
-        | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo" | "exec"
-        | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi" | "object"
-        | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit" | "randomkey"
-        | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
+        | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|help"
+        | "client|getname" | "client|id" | "client|info" | "client|kill" | "client|list"
+        | "client|reply" | "client|setinfo" | "client|setname" | "client|unblock" | "config"
+        | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo"
+        | "exec" | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi"
+        | "object" | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit"
+        | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
         | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
         | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
         | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"

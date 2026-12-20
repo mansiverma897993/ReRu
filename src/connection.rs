@@ -35,7 +35,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         b"SELECT" => command.len() == 2,
         b"RESET" => command.len() == 1,
         b"CLIENT" => match command.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
-            Some(b"ID" | b"GETNAME" | b"INFO") => command.len() == 2,
+            Some(b"HELP" | b"ID" | b"GETNAME" | b"INFO") => command.len() == 2,
             Some(b"SETNAME") => command.len() == 3,
             Some(b"SETINFO") => command.len() == 4,
             Some(b"REPLY") => command.len() == 3,
@@ -53,7 +53,9 @@ pub fn client_subcommand_name(command: &[Vec<u8>]) -> Option<&'static str> {
         return None;
     }
     let subcommand = command.get(1)?;
-    if subcommand.eq_ignore_ascii_case(b"KILL") {
+    if subcommand.eq_ignore_ascii_case(b"HELP") {
+        Some("client|help")
+    } else if subcommand.eq_ignore_ascii_case(b"KILL") {
         Some("client|kill")
     } else if subcommand.eq_ignore_ascii_case(b"LIST") {
         Some("client|list")
@@ -64,6 +66,28 @@ pub fn client_subcommand_name(command: &[Vec<u8>]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn client_help() -> Vec<u8> {
+    let entries = [
+        "CLIENT HELP",
+        "CLIENT GETNAME",
+        "CLIENT ID",
+        "CLIENT INFO",
+        "CLIENT KILL <ip:port> | ID <id> | ADDR <ip:port> | SKIPME YES|NO (filters may be combined)",
+        "CLIENT LIST [ID <id> [<id> ...] | TYPE NORMAL|MASTER|REPLICA|SLAVE|PUBSUB]",
+        "CLIENT REPLY ON|OFF|SKIP",
+        "CLIENT SETINFO LIB-NAME|LIB-VER <value>",
+        "CLIENT SETNAME <name>",
+        "CLIENT UNBLOCK <client-id> [TIMEOUT|ERROR]",
+    ];
+
+    let values: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|entry| entry.as_bytes().to_vec())
+        .collect();
+
+    protocol::array(&values)
 }
 
 fn valid_text(value: &[u8]) -> bool {
@@ -192,6 +216,7 @@ impl Session {
             }
         } else if c[0].eq_ignore_ascii_case(b"CLIENT") {
             match c[1].to_ascii_uppercase().as_slice() {
+                b"HELP" => client_help(),
                 b"ID" => format!(":{}\r\n", self.id).into_bytes(),
                 b"GETNAME" => {
                     let name = client.name();

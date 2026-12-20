@@ -65,6 +65,15 @@ pub struct Registration<'a> {
 }
 
 impl Registry {
+    pub fn blocked_count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|client| client.blocked.load(Ordering::Acquire))
+            .count()
+    }
+
     pub fn register(
         &self,
         id: u64,
@@ -182,14 +191,6 @@ impl Registration<'_> {
         self.client.killed.load(Ordering::Relaxed)
     }
 
-    /// Marks this connection blocked until the returned guard is dropped.
-    /// Any earlier unblock request is cleared first.
-    pub fn begin_block(&self) -> Blocking<'_> {
-        self.client.unblock.store(0, Ordering::Relaxed);
-        self.client.blocked.store(true, Ordering::Release);
-        Blocking(&self.client)
-    }
-
     pub fn record_command(&self, name: &'static str) {
         let mut activity = self.client.activity.lock().unwrap();
         activity.last_command = name;
@@ -270,7 +271,13 @@ impl Drop for Blocking<'_> {
 /// second thread or consuming bytes from the client's command stream.
 pub struct DisconnectProbe<'a>(&'a LiveClient);
 
-impl DisconnectProbe<'_> {
+impl<'a> DisconnectProbe<'a> {
+    pub fn begin_block(&self) -> Blocking<'a> {
+        self.0.unblock.store(0, Ordering::Relaxed);
+        self.0.blocked.store(true, Ordering::Release);
+        Blocking(self.0)
+    }
+
     pub fn killed(&self) -> bool {
         self.0.killed.load(Ordering::Relaxed)
     }
@@ -357,9 +364,9 @@ impl Limits {
         }
     }
 
-    pub fn info(&self) -> String {
+    pub fn info(&self, blocked: usize) -> String {
         format!(
-            "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\n\r\n",
+            "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{blocked}\r\n\r\n",
             self.active.load(Ordering::Relaxed),
             self.maximum()
         )

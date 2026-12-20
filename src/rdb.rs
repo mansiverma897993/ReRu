@@ -236,6 +236,10 @@ impl<'a> Decoder<'a> {
                 self.budget(items.len().saturating_mul(32))?;
                 collection(1, items)
             }
+            28 => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RDB arrays are not supported yet",
+            )),
             _ => Err(invalid(&format!("unsupported RDB value type {kind}"))),
         }
     }
@@ -436,6 +440,7 @@ fn put_value(out: &mut Vec<u8>, key: Option<&[u8]>, value: &Value) -> io::Result
         Value::SortedSet(_) => 5,
         Value::Stream(_) => return Err(invalid("RDB streams are not supported yet")),
         Value::VectorSet(_) => return Err(invalid("RDB vector sets are not supported yet")),
+        Value::Array(_) => return Err(invalid("RDB arrays are not supported yet")),
     };
     out.push(kind);
     if let Some(key) = key {
@@ -475,6 +480,7 @@ fn put_value(out: &mut Vec<u8>, key: Option<&[u8]>, value: &Value) -> io::Result
         }
         Value::Stream(_) => unreachable!(),
         Value::VectorSet(_) => unreachable!(),
+        Value::Array(_) => unreachable!(),
     }
     Ok(())
 }
@@ -728,6 +734,9 @@ fn restore(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     let value = match restore_value(&command[3]) {
         Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return protocol::error(&error.to_string())
+        }
         Err(_) => return protocol::error("DUMP payload version or checksum are wrong"),
     };
     let now_unix = crate::unix_millis();
@@ -786,6 +795,13 @@ fn save(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     {
         store.rdb.saving.store(false, Ordering::Release);
         return protocol::error("RDB vector sets are not supported yet");
+    }
+    if entries
+        .values()
+        .any(|entry| matches!(&entry.value, Value::Array(_)))
+    {
+        store.rdb.saving.store(false, Ordering::Release);
+        return protocol::error("RDB arrays are not supported yet");
     }
     let owned = store.clone();
     let write = move || {

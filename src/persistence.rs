@@ -158,6 +158,15 @@ fn encode_entries<'a>(
                     put_u64(&mut output, score.to_bits());
                 }
             }
+            Value::Array(array) => {
+                output.push(11);
+                put_u64(&mut output, array.next);
+                put_u64(&mut output, array.items.len() as u64);
+                for (&index, value) in &array.items {
+                    put_u64(&mut output, index);
+                    put_bytes(&mut output, value)?;
+                }
+            }
             Value::VectorSet(set) => {
                 output.push(10);
                 put_u64(&mut output, set.dimensions as u64);
@@ -325,6 +334,26 @@ pub fn decode(bytes: &[u8]) -> io::Result<HashMap<Vec<u8>, Entry>> {
                     }
                 }
                 Value::SortedSet(members)
+            }
+            11 => {
+                let next = read_u64(&mut cursor)?;
+                let raw = read_u64(&mut cursor)?;
+                let count = bounded_count(&cursor, raw, 16)?;
+                if count == 0 {
+                    return Err(invalid());
+                }
+                let mut array = crate::arrays::SparseArray {
+                    next,
+                    ..Default::default()
+                };
+                for _ in 0..count {
+                    let index = read_u64(&mut cursor)?;
+                    let value = read_bytes(&mut cursor)?;
+                    if index == u64::MAX || array.items.insert(index, value).is_some() {
+                        return Err(invalid());
+                    }
+                }
+                Value::Array(array)
             }
             10 => {
                 let dimensions = usize::try_from(read_u64(&mut cursor)?).map_err(|_| invalid())?;
@@ -520,6 +549,45 @@ mod tests {
             .unwrap();
         duplicate[position..position + 3].copy_from_slice(b"one");
         assert!(decode(&duplicate).is_err());
+    }
+
+    #[test]
+    fn array_snapshot_rejects_empty_duplicate_invalid_and_truncated_slots() {
+        let mut valid = MAGIC.to_vec();
+        put_u64(&mut valid, 1);
+        put_bytes(&mut valid, b"array").unwrap();
+        put_u64(&mut valid, u64::MAX);
+        valid.push(11);
+        put_u64(&mut valid, u64::MAX);
+        let count_offset = valid.len();
+        put_u64(&mut valid, 2);
+        let first_index = valid.len();
+        put_u64(&mut valid, 0);
+        put_bytes(&mut valid, b"zero\0").unwrap();
+        let second_index = valid.len();
+        put_u64(&mut valid, u64::MAX - 1);
+        put_bytes(&mut valid, b"last").unwrap();
+        assert!(
+            matches!(&decode(&valid).unwrap()[b"array".as_slice()].value,
+            Value::Array(array) if array.next==u64::MAX && array.items.len()==2 && array.len()==u64::MAX)
+        );
+        let mut duplicate = valid.clone();
+        duplicate[second_index..second_index + 8].copy_from_slice(&0u64.to_be_bytes());
+        let mut invalid_index = valid.clone();
+        invalid_index[first_index..first_index + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+        let mut empty = valid.clone();
+        empty[count_offset..count_offset + 8].copy_from_slice(&0u64.to_be_bytes());
+        let mut oversized = valid.clone();
+        oversized[count_offset..count_offset + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+        for bytes in [
+            duplicate,
+            invalid_index,
+            empty,
+            oversized,
+            valid[..valid.len() - 1].to_vec(),
+        ] {
+            assert!(decode(&bytes).is_err());
+        }
     }
 
     #[test]

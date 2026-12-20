@@ -463,6 +463,15 @@ fn append_value(output: &mut Vec<u8>, key: &[u8], entry: &Entry) -> io::Result<(
                 start = end;
             }
         }
+        Value::Array(array) => {
+            for (&index, value) in &array.items {
+                command(
+                    output,
+                    &[b"ARSET", key, index.to_string().as_bytes(), value],
+                );
+            }
+            command(output, &[b"ARSEEK", key, array.next.to_string().as_bytes()]);
+        }
         Value::VectorSet(set) => {
             let mut members: Vec<_> = set.members.iter().collect();
             members.sort_by_key(|(member, _)| *member);
