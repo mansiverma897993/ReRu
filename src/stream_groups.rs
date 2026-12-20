@@ -598,7 +598,12 @@ pub fn blocking_read(
         }
         if !blocking || group_has_turn(&options, store, &waiter) {
             let response = crate::execute_checked(command, store, false);
-            crate::save_and_publish(store)?;
+            if response.starts_with(b"-MISCONF ") {
+                return Ok(response);
+            }
+            if let Err(error) = crate::save_and_publish(store) {
+                return Ok(crate::misconf(&error));
+            }
             if response != b"*-1\r\n" || !blocking {
                 return Ok(response);
             }

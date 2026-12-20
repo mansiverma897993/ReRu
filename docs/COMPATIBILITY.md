@@ -222,6 +222,42 @@ A dataset larger than 512 MiB cannot be snapshotted and returns MISCONF. A faile
 `-MISCONF`, and keeps the connection open. Snapshot key counts are bounded by
 the payload size instead of a fixed 1,000,000-key cap.
 
+### AOF append failures
+
+The saved boundary is the byte offset after the last fully synced `MULTI`/`EXEC`
+batch. Reads remain available in every state. Writes are admitted before
+mutation; an append failure can still happen after mutation.
+
+| State | Write admission and recovery | Memory and restart |
+| --- | --- | --- |
+| Healthy (`ok`) | Writes proceed only when the file length equals the saved boundary. A write/open/sync error moves the AOF to `repairable`; a file shorter than the boundary moves it to `needs_rewrite`. | A command whose append fails after execution remains visible in memory and is queued for persistence. Restart replays complete transactions and their absolute TTLs. |
+| Failed, repairable | Until repair succeeds, later writes return `MISCONF` before mutation. The next write admission truncates to the saved boundary, syncs, and verifies the exact length; if successful, that write proceeds. | Reads see the current in-memory dataset, including mutations from an append-failed command. Lazy expiry may remove a key and marks it for persistence; active expiry pauses. Restart keeps the acknowledged prefix and discards an unterminated transaction. |
+| Truncation failed | This remains `repairable`; no append is attempted after an unverified tail. Each write is refused before mutation until a later repair verifies the saved boundary, or a successful `BGREWRITEAOF` replaces the file. | In-memory values remain visible as above. Restart replays complete `EXEC` batches only and truncates an open or partial tail. |
+| AOF shortened (`needs_rewrite`) | Writes are refused before mutation until `BGREWRITEAOF` succeeds or the process restarts and replays the available file to establish a new boundary. | The running process retains its current memory. A rewrite persists that dataset. Restart cannot restore an acknowledged prefix that was physically lost; it replays only complete transactions still present in the file, with absolute TTLs. |
+
+`EXEC` is refused as a whole if admission fails before it runs. If its append
+fails after execution, the transaction remains visible in memory and is queued
+for recovery. An append-failed command may therefore become durable after a
+later successful append or rewrite; a write refused by admission does not
+mutate memory. `PFCOUNT` is gated because it may update the HyperLogLog cache.
+
+`INFO persistence` retains the existing AOF fields and adds
+`aof_last_write_status` (`ok` or `err`), `aof_write_state` (`ok`, `repairable`,
+or `needs_rewrite`), `aof_last_synced_size`, `aof_write_failures`, and
+`aof_last_write_error`. The error field replaces carriage returns and newlines
+with spaces.
+
+Each append commits in two phases: ReRu writes and syncs the transaction body,
+then writes and syncs its closing `EXEC` marker. If syncing the body fails and
+truncation also fails, restart replay discards the unterminated `MULTI` batch
+and keeps the previously synced prefix, including its TTLs. A failure of only
+the final `EXEC` sync combined with failed truncation can still replay the
+complete batch: the single-file format has no checksum to distinguish it from a
+committed batch. This recovery behavior is ReRu-specific; Redis's AOF recovery
+and multi-part format differ.
+See
+[Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
+
 ## Memory limit and eviction
 
 `--maxmemory SIZE` accepts bytes or `k`/`kb`, `m`/`mb`, and `g`/`gb` suffixes.
@@ -559,8 +595,8 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   for a full sync. Replicas configured with `--snapshot` still write a complete
   local snapshot for each update. Redis PSYNC, partial resynchronization,
   acknowledgments, WAIT and failover are not implemented.
-- Persistence errors do not roll back the in-memory command. Disk failure
-  recovery and configurable durability policy need further work.
+- Snapshot and replication persistence errors do not roll back the in-memory
+  command. AOF append failure and recovery behavior is described above.
 
 ### AOF compaction
 
@@ -587,6 +623,10 @@ need performance and crash-fault testing.
 `INFO persistence` adds `aof_enabled`, `aof_rewrite_in_progress`,
 `aof_last_bgrewrite_status`, `aof_rewrites` (successful rewrites since startup),
 `aof_current_size`, and `aof_base_size` (size at startup or last successful rewrite).
+It also reports `aof_last_write_status`, `aof_write_state`,
+`aof_last_synced_size`, `aof_write_failures`, and the sanitized
+`aof_last_write_error`; see [AOF append failures](#aof-append-failures) for
+state transitions and recovery.
 `CONFIG GET appendonly` and `CONFIG GET appendfsync` report the startup mode and
 fixed `always` fsync policy; changing these through CONFIG SET is unsupported.
 

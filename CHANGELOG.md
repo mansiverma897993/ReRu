@@ -85,7 +85,16 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   truncated by the 500 ms socket write timeout.
 - The AOF writer splits large keys below the replay bulk limit, and snapshots
   with more than 1,000,000 keys decode again.
-- AOF write failures return `-MISCONF` and keep the client connection open.
+- AOF writes are gated before mutation while persistence is failed and return
+  `-MISCONF` without closing the connection. `INFO persistence` reports
+  `aof_last_write_status`, `aof_write_state`, `aof_last_synced_size`,
+  `aof_write_failures`, and `aof_last_write_error`. Recovery replays only
+  complete transactions, retains the last acknowledged prefix and absolute
+  TTLs, and persists lazy expiry changes after repair. Append-failed mutations
+  remain visible in memory and may become durable after recovery. A body-sync
+  failure with failed rollback leaves an unterminated transaction that restart
+  discards; if only the final `EXEC` sync and rollback fail, the complete batch
+  may still replay.
 - `ZADD ... GT|LT INCR` compares the resulting score instead of the increment.
 - Negative hash-field expiry values are rejected instead of deleting fields.
 - Out-of-range score and weight literals are rejected instead of storing

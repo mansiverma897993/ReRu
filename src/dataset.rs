@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub(crate) struct Dataset {
     entries: HashMap<Vec<u8>, Entry>,
+    expired_keys: HashSet<Vec<u8>>,
     // A rollback snapshot shares the index until key membership changes.
     scan: Arc<ScanIndex>,
 }
@@ -106,8 +107,21 @@ impl Dataset {
         Some(entry)
     }
 
+    pub fn mark_expired(&mut self, key: &[u8]) {
+        self.expired_keys.insert(key.to_vec());
+    }
+
+    pub fn take_expired_keys(&mut self) -> HashSet<Vec<u8>> {
+        std::mem::take(&mut self.expired_keys)
+    }
+
+    pub fn clear_expired_keys(&mut self) {
+        self.expired_keys.clear();
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.expired_keys.clear();
         let scan = Arc::make_mut(&mut self.scan);
         scan.tokens.clear();
         scan.keys.clear();
@@ -119,6 +133,7 @@ impl Dataset {
 
     pub fn replace(&mut self, entries: HashMap<Vec<u8>, Entry>) {
         // Preserve cursors for keys shared by the old and new replica state.
+        self.expired_keys.clear();
         let scan = Arc::make_mut(&mut self.scan);
         scan.tokens.retain(|key, token| {
             if entries.contains_key(key.as_ref()) {
