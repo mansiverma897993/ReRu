@@ -34,7 +34,7 @@ mod waiters;
 use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -117,6 +117,7 @@ struct SharedStore {
     client_registry: clients::Registry,
     pubsub: pubsub::Hub,
     cluster: Option<cluster::Cluster>,
+    bound_address: SocketAddr,
 }
 
 #[derive(Default)]
@@ -2526,6 +2527,7 @@ fn main() -> io::Result<()> {
         HashMap::new()
     };
     let store: Store = Arc::new(SharedStore {
+        bound_address: bound,
         entries: Mutex::new(entries.into()),
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),

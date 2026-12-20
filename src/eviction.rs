@@ -287,6 +287,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 b"slowlog-log-slower-than".as_slice(),
                 store.slowlog.threshold_us().to_string(),
             ),
+            (b"port".as_slice(), store.bound_address.port().to_string()),
+            (b"bind".as_slice(), store.bound_address.ip().to_string()),
         ] {
             if command[2..]
                 .iter()
