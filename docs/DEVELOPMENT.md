@@ -92,6 +92,24 @@ Run one file:
 cargo test --test sorted_sets
 ```
 
+### AOF fault injection
+
+Debug builds read `RERU_AOF_FAULTS` once when the server starts. Positive
+counter values can be combined with commas:
+
+```sh
+RERU_AOF_FAULTS=sync=2,truncate=1 cargo run -- --appendonly appendonly.aof
+```
+
+In PowerShell, set `$env:RERU_AOF_FAULTS = "sync=2,truncate=1"` before starting
+the server with `cargo run -- --appendonly appendonly.aof`.
+`short_write=N` writes half of the transaction body on append attempt N;
+`sync=N` injects a sync failure after that attempt's body write;
+`truncate=K` makes the next K rollback, repair, or incomplete-tail truncation
+attempts fail. Attempts are counted from server startup. Unknown names and
+invalid or zero values are ignored. Fault injection is not compiled into
+release builds.
+
 ### Differential tests against Redis
 
 These compare exact replies with a reference server and skip when the variable

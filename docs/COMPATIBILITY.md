@@ -224,25 +224,22 @@ the payload size instead of a fixed 1,000,000-key cap.
 
 ### AOF append failures
 
-The AOF health state tracks the byte offset at the end of the last fully synced
-`MULTI`/`EXEC` batch. An append, open, metadata, write, sync, or repair error
-marks the file `repairable`; a file shorter than that offset is marked
-`needs_rewrite` because an acknowledged prefix may be missing. Dataset writes
-are admitted before mutation. While admission fails they return `MISCONF` and
-leave the attempted write unchanged; reads remain available. A failed command
-whose append fails after mutation remains visible in memory, and its changed
-keys are re-queued. Consequently, a `MISCONF` command may be persisted by a
-later successful append or rewrite.
+The saved boundary is the byte offset after the last fully synced `MULTI`/`EXEC`
+batch. Reads remain available in every state. Writes are admitted before
+mutation; an append failure can still happen after mutation.
 
-On the next write admission in `repairable`, ReRu truncates to the saved offset,
-syncs, and verifies the exact file length before resuming writes. A failed
-repair keeps writes blocked. In `needs_rewrite`, writes remain blocked until a
-successful `BGREWRITEAOF` or restart replay establishes a new boundary; restart
-cannot restore an acknowledged prefix that was physically lost. `EXEC` is
-refused as a whole if admission fails before execution. If its append fails
-after execution, the in-memory transaction remains visible and its keys are
-re-queued. Active expiry pauses while the AOF is failed, while reads still hide
-expired values. `PFCOUNT` is gated because it may update the HyperLogLog cache.
+| State | Write admission and recovery | Memory and restart |
+| --- | --- | --- |
+| Healthy (`ok`) | Writes proceed only when the file length equals the saved boundary. A write/open/sync error moves the AOF to `repairable`; a file shorter than the boundary moves it to `needs_rewrite`. | A command whose append fails after execution remains visible in memory and is queued for persistence. Restart replays complete transactions and their absolute TTLs. |
+| Failed, repairable | Until repair succeeds, later writes return `MISCONF` before mutation. The next write admission truncates to the saved boundary, syncs, and verifies the exact length; if successful, that write proceeds. | Reads see the current in-memory dataset, including mutations from an append-failed command. Lazy expiry may remove a key and marks it for persistence; active expiry pauses. Restart keeps the acknowledged prefix and discards an unterminated transaction. |
+| Truncation failed | This remains `repairable`; no append is attempted after an unverified tail. Each write is refused before mutation until a later repair verifies the saved boundary, or a successful `BGREWRITEAOF` replaces the file. | In-memory values remain visible as above. Restart replays complete `EXEC` batches only and truncates an open or partial tail. |
+| AOF shortened (`needs_rewrite`) | Writes are refused before mutation until `BGREWRITEAOF` succeeds or the process restarts and replays the available file to establish a new boundary. | The running process retains its current memory. A rewrite persists that dataset. Restart cannot restore an acknowledged prefix that was physically lost; it replays only complete transactions still present in the file, with absolute TTLs. |
+
+`EXEC` is refused as a whole if admission fails before it runs. If its append
+fails after execution, the transaction remains visible in memory and is queued
+for recovery. An append-failed command may therefore become durable after a
+later successful append or rewrite; a write refused by admission does not
+mutate memory. `PFCOUNT` is gated because it may update the HyperLogLog cache.
 
 `INFO persistence` retains the existing AOF fields and adds
 `aof_last_write_status` (`ok` or `err`), `aof_write_state` (`ok`, `repairable`,
@@ -250,19 +247,14 @@ or `needs_rewrite`), `aof_last_synced_size`, `aof_write_failures`, and
 `aof_last_write_error`. The error field replaces carriage returns and newlines
 with spaces.
 
-Debug builds can read `RERU_AOF_FAULTS` once at startup for deterministic
-testing: `short_write=N`, `sync=N`, and `truncate=K` can be combined with
-commas. Invalid names and numbers are ignored. The hook is not compiled into
-release builds and adds no dependency.
-
 Each append commits in two phases: ReRu writes and syncs the transaction body,
 then writes and syncs its closing `EXEC` marker. If syncing the body fails and
 truncation also fails, restart replay discards the unterminated `MULTI` batch
-and keeps the previously synced prefix, including its TTLs. The remaining
-limitation is a failure of only the final `EXEC` sync combined with failed
-truncation: the complete batch may still replay because the single-file format
-has no checksums to distinguish it from a committed batch. This recovery
-behavior is ReRu-specific; Redis's AOF recovery and multi-part format differ.
+and keeps the previously synced prefix, including its TTLs. A failure of only
+the final `EXEC` sync combined with failed truncation can still replay the
+complete batch: the single-file format has no checksum to distinguish it from a
+committed batch. This recovery behavior is ReRu-specific; Redis's AOF recovery
+and multi-part format differ.
 See
 [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
 
