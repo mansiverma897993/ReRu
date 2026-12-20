@@ -280,6 +280,7 @@ fn rewrite_file(
     let size = install_rewrite(path, &temporary.0, offset)?;
     store.aof_state.reset(size);
     store.pending_keys.lock().unwrap().clear();
+    store.entries.lock().unwrap().clear_expired_keys();
     Ok(size)
 }
 

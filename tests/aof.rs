@@ -349,6 +349,60 @@ fn failed_sync_repairs_on_the_next_write_and_requeues_the_failed_key() {
 }
 
 #[test]
+fn expiry_while_aof_failed_does_not_append_after_unverified_tail() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    let safe_length;
+    let unverified_length;
+    {
+        let server = Server::start_with_env(
+            &["--appendonly", filename],
+            &[("RERU_AOF_FAULTS", "sync=3,truncate=1")],
+        );
+        let mut client = Client::new(&server);
+        assert_eq!(
+            client.call(&[b"SET", b"expired", b"short", b"PX", b"250"]),
+            ok()
+        );
+        assert_eq!(
+            client.call(&[b"SET", b"keeper", b"live", b"PX", b"60000"]),
+            ok()
+        );
+        safe_length = std::fs::metadata(&path).unwrap().len();
+        assert!(matches!(
+            client.call(&[b"SET", b"failed", b"visible"]),
+            Reply::Error(message) if message.starts_with(b"MISCONF")
+        ));
+        unverified_length = std::fs::metadata(&path).unwrap().len();
+        assert!(unverified_length > safe_length);
+
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert_eq!(client.call(&[b"GET", b"expired"]), Reply::Bulk(None));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), unverified_length);
+        let info = persistence_info(&mut client);
+        info_has(&info, "aof_write_state", "repairable");
+        info_has(&info, "aof_last_synced_size", safe_length);
+
+        assert_eq!(client.call(&[b"SET", b"recovered", b"yes"]), ok());
+        let info = persistence_info(&mut client);
+        info_has(&info, "aof_write_state", "ok");
+        info_has(&info, "aof_write_failures", 1);
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut client = Client::new(&server);
+        assert_eq!(client.call(&[b"GET", b"expired"]), Reply::Bulk(None));
+        assert_eq!(client.call(&[b"GET", b"keeper"]), bulk(b"live"));
+        assert!(
+            matches!(client.call(&[b"PTTL", b"keeper"]), Reply::Integer(ttl) if ttl > 0 && ttl <= 60000)
+        );
+        assert_eq!(client.call(&[b"GET", b"recovered"]), bulk(b"yes"));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn unverified_batch_is_rejected_on_restart_when_sync_and_rollback_both_fail() {
     let path = path();
     let filename = path.to_str().unwrap();

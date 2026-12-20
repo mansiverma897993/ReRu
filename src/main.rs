@@ -481,7 +481,12 @@ fn aof_write_gate(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
 }
 
 fn save_and_publish(store: &Store) -> io::Result<()> {
-    let changed_keys: Vec<_> = store.pending_keys.lock().unwrap().drain().collect();
+    let expired_keys = store.entries.lock().unwrap().take_expired_keys();
+    let changed_keys: Vec<_> = {
+        let mut pending = store.pending_keys.lock().unwrap();
+        pending.extend(expired_keys);
+        pending.drain().collect()
+    };
     if changed_keys.is_empty() {
         return Ok(());
     }
@@ -647,19 +652,26 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
 }
 
 fn remove_expired(store: &mut Dataset, key: &[u8]) {
-    if store.get(key).is_some_and(|entry| {
-        entry
-            .expires_at
-            .is_some_and(|expiry| Instant::now() >= expiry.at)
-    }) {
+    let now = Instant::now();
+    if store
+        .get(key)
+        .is_some_and(|entry| entry.expires_at.is_some_and(|expiry| now >= expiry.at))
+    {
         store.remove(key);
+        store.mark_expired(key);
     } else if let Some(Entry {
         value: Value::Hash(hash),
         ..
     }) = store.get_mut(key)
     {
-        if hash.prune(Instant::now()) > 0 && hash.is_empty() {
-            store.remove(key);
+        if hash.prune(now) > 0 {
+            if store
+                .get(key)
+                .is_some_and(|entry| matches!(&entry.value, Value::Hash(hash) if hash.is_empty()))
+            {
+                store.remove(key);
+            }
+            store.mark_expired(key);
         }
     }
 }
