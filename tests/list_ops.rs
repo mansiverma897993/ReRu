@@ -269,3 +269,179 @@ fn list_count_and_lpos_errors_match_redis() {
         array(vec![bulk(b"a"), bulk(b"b"), bulk(b"c")])
     );
 }
+
+fn list(values: &[&[u8]]) -> Reply {
+    array(values.iter().map(|value| bulk(value)).collect())
+}
+
+fn contents(client: &mut Client, key: &[u8]) -> Reply {
+    client.call(&[b"LRANGE", key, b"0", b"-1"])
+}
+
+#[test]
+fn lmovem_moves_batches_in_redis_order() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    let reset = |c: &mut Client| {
+        c.call(&[b"DEL", b"s", b"d"]);
+        c.call(&[b"RPUSH", b"s", b"a", b"b", b"c\0\r\n"]);
+        c.call(&[b"RPUSH", b"d", b"x"]);
+    };
+
+    reset(&mut c);
+    assert_eq!(
+        c.call(&[b"LMOVEM", b"s", b"d", b"LEFT", b"RIGHT"]),
+        list(&[b"a"])
+    );
+    assert_eq!(contents(&mut c, b"d"), list(&[b"x", b"a"]));
+
+    reset(&mut c);
+    let obo: &[&[u8]] = &[
+        b"LMOVEM", b"s", b"d", b"LEFT", b"LEFT", b"COUNT", b"2", b"OBO",
+    ];
+    assert_eq!(c.call(obo), list(&[b"b", b"a"]));
+    assert_eq!(contents(&mut c, b"d"), list(&[b"b", b"a", b"x"]));
+
+    reset(&mut c);
+    let bulk_order: &[&[u8]] = &[
+        b"LMOVEM", b"s", b"d", b"LEFT", b"LEFT", b"COUNT", b"9", b"BULK",
+    ];
+    assert_eq!(c.call(bulk_order), list(&[b"a", b"b", b"c\0\r\n"]));
+    assert_eq!(c.call(&[b"EXISTS", b"s"]), integer(0));
+
+    reset(&mut c);
+    let too_many: &[&[u8]] = &[
+        b"LMOVEM", b"s", b"d", b"LEFT", b"LEFT", b"EXACTLY", b"4", b"BULK",
+    ];
+    assert_eq!(c.call(too_many), Reply::Array(None));
+    assert_eq!(contents(&mut c, b"s"), list(&[b"a", b"b", b"c\0\r\n"]));
+    assert_eq!(contents(&mut c, b"d"), list(&[b"x"]));
+}
+
+#[test]
+fn lmovem_keeps_ttls_runs_in_transactions_and_fails_without_writing() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    c.call(&[b"RPUSH", b"s", b"a", b"b"]);
+    c.call(&[b"SET", b"text", b"v"]);
+    let wrong_type: &[&[u8]] = &[b"LMOVEM", b"s", b"text", b"LEFT", b"LEFT"];
+    assert!(matches!(c.call(wrong_type), Reply::Error(e) if e.starts_with(b"WRONGTYPE")));
+    assert_eq!(contents(&mut c, b"s"), list(&[b"a", b"b"]));
+
+    c.call(&[b"EXPIRE", b"s", b"100"]);
+    assert_eq!(c.call(&[b"MULTI"]), ok());
+    c.call(&[
+        b"LMOVEM", b"s", b"s", b"LEFT", b"RIGHT", b"EXACTLY", b"2", b"OBO",
+    ]);
+    assert_eq!(c.call(&[b"EXEC"]), array(vec![list(&[b"a", b"b"])]));
+    assert_eq!(c.call(&[b"TTL", b"s"]), integer(100));
+}
+
+/// Every direction, selector, ordering, size and key pairing, against Redis.
+#[test]
+fn lmovem_matches_reference_redis() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    let source: &[u8] = b"{reru-diff}:src";
+    let other: &[u8] = b"{reru-diff}:dst";
+    let mut compare = |command: &[&[u8]]| {
+        assert_eq!(
+            ours.call(command),
+            redis.call(command),
+            "{}",
+            command
+                .iter()
+                .map(|part| String::from_utf8_lossy(part))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    };
+    let sides: [&[u8]; 2] = [b"LEFT", b"RIGHT"];
+    let mut trailers: Vec<Vec<&[u8]>> = vec![vec![]];
+    for selector in [b"COUNT".as_slice(), b"EXACTLY"] {
+        for count in [b"1".as_slice(), b"2", b"3", b"9", b"0", b"-1", b"x"] {
+            for ordering in [b"OBO".as_slice(), b"BULK", b"NOPE"] {
+                trailers.push(vec![selector, count, ordering]);
+            }
+        }
+    }
+    trailers.push(vec![b"COUNT"]);
+    trailers.push(vec![b"COUNT", b"1"]);
+    trailers.push(vec![b"BAD", b"1", b"OBO"]);
+    for size in [0, 1, 3] {
+        for destination in [source, other] {
+            for from in sides {
+                for to in sides {
+                    for trailer in &trailers {
+                        compare(&[b"DEL", source, other]);
+                        for value in [b"a".as_slice(), b"b", b"c"].iter().take(size) {
+                            compare(&[b"RPUSH", source, value]);
+                        }
+                        compare(&[b"RPUSH", other, b"x", b"y"]);
+                        let mut command: Vec<&[u8]> =
+                            vec![b"LMOVEM", source, destination, from, to];
+                        command.extend_from_slice(trailer);
+                        compare(&command);
+                        compare(&[b"LRANGE", source, b"0", b"-1"]);
+                        compare(&[b"LRANGE", other, b"0", b"-1"]);
+                    }
+                }
+            }
+        }
+    }
+    compare(&[b"DEL", source, other]);
+    compare(&[b"SET", other, b"v"]);
+    compare(&[b"LMOVEM", source, other, b"LEFT", b"LEFT"]);
+    compare(&[b"LMOVEM", other, source, b"LEFT", b"LEFT"]);
+    compare(&[b"RPUSH", source, b"a"]);
+    compare(&[b"LMOVEM", source, other, b"LEFT", b"LEFT"]);
+    compare(&[
+        b"LMOVEM", source, other, b"LEFT", b"LEFT", b"EXACTLY", b"2", b"OBO",
+    ]);
+    compare(&[b"LMOVEM", source, other, b"UP", b"LEFT"]);
+    compare(&[b"LMOVEM", source, other, b"LEFT"]);
+    compare(&[b"DEL", source, other]);
+}
+
+#[test]
+fn lmovem_invalidates_watches_replicates_and_respects_noeviction() {
+    let server = Server::start();
+    let replica = Server::start_with(&["--replicaof", "127.0.0.1", &server.port.to_string()]);
+    let mut c = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    c.call(&[b"RPUSH", b"s", b"a", b"b"]);
+    assert_eq!(watcher.call(&[b"WATCH", b"d"]), ok());
+    c.call(&[
+        b"LMOVEM", b"s", b"d", b"LEFT", b"RIGHT", b"COUNT", b"1", b"BULK",
+    ]);
+    watcher.call(&[b"MULTI"]);
+    watcher.call(&[b"PING"]);
+    assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+
+    let mut r = Client::new(&replica);
+    for _ in 0..200 {
+        if contents(&mut r, b"d") == list(&[b"a"]) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(contents(&mut r, b"d"), list(&[b"a"]));
+    assert!(matches!(
+        r.call(&[b"LMOVEM", b"d", b"s", b"LEFT", b"LEFT"]),
+        Reply::Error(e) if e.starts_with(b"READONLY")
+    ));
+
+    // A new destination key with the source kept needs more memory.
+    c.call(&[b"RPUSH", b"s", b"c"]);
+    assert_eq!(c.call(&[b"CONFIG", b"SET", b"maxmemory", b"1"]), ok());
+    assert!(matches!(
+        c.call(&[b"LMOVEM", b"s", b"a-new-destination", b"LEFT", b"LEFT"]),
+        Reply::Error(e) if e.starts_with(b"OOM")
+    ));
+    assert_eq!(contents(&mut c, b"s"), list(&[b"b", b"c"]));
+    assert_eq!(c.call(&[b"EXISTS", b"a-new-destination"]), integer(0));
+}

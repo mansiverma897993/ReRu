@@ -657,6 +657,14 @@ fn static_nodes_route_keys_and_reject_cross_slot_writes() {
         Reply::Error(format!("MOVED 5061 {left_endpoint}").into_bytes())
     );
     assert_eq!(
+        left.call(&[b"LMOVEM", b"bar", b"foo", b"LEFT", b"LEFT"]),
+        Reply::Error(b"CROSSSLOT Keys in request don't hash to the same slot".to_vec())
+    );
+    assert_eq!(
+        left.call(&[b"LMOVEM", b"{bar}:from", b"{bar}:to", b"LEFT", b"LEFT"]),
+        Reply::Array(None)
+    );
+    assert_eq!(
         left.call(&[b"LCS", b"bar", b"foo"]),
         Reply::Error(b"CROSSSLOT Keys in request don't hash to the same slot".to_vec())
     );

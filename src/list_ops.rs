@@ -12,6 +12,7 @@ enum Command {
     Rpushx,
     Insert,
     Move,
+    Movem,
     Rpoplpush,
     Pos,
     Rem,
@@ -28,6 +29,7 @@ fn parse(name: &[u8]) -> Option<Command> {
         (b"RPUSHX", Rpushx),
         (b"LINSERT", Insert),
         (b"LMOVE", Move),
+        (b"LMOVEM", Movem),
         (b"RPOPLPUSH", Rpoplpush),
         (b"LPOS", Pos),
         (b"LREM", Rem),
@@ -44,6 +46,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         Command::Rpop => command.len() == 2 || command.len() == 3,
         Command::Lpushx | Command::Rpushx => command.len() >= 3,
         Command::Insert | Command::Move => command.len() == 5,
+        Command::Movem => command.len() >= 5,
         Command::Rpoplpush => command.len() == 3,
         Command::Pos => command.len() >= 3,
     })
@@ -220,6 +223,129 @@ fn move_item(command: &[Vec<u8>], store: &Store, legacy: bool) -> Vec<u8> {
     protocol::bulk(&value)
 }
 
+fn is_left(value: &[u8]) -> Result<bool, Vec<u8>> {
+    if value.eq_ignore_ascii_case(b"LEFT") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case(b"RIGHT") {
+        Ok(false)
+    } else {
+        Err(protocol::error("syntax error"))
+    }
+}
+
+struct MovemOptions {
+    from_left: bool,
+    to_left: bool,
+    count: usize,
+    exactly: bool,
+    one_by_one: bool,
+}
+
+/// Redis validates every `LMOVEM` argument before it looks up either key.
+fn movem_options(command: &[Vec<u8>]) -> Result<MovemOptions, Vec<u8>> {
+    let mut options = MovemOptions {
+        from_left: is_left(&command[3])?,
+        to_left: is_left(&command[4])?,
+        count: 1,
+        exactly: false,
+        one_by_one: false,
+    };
+    if command.len() == 5 {
+        return Ok(options);
+    }
+    // The trailer is always <COUNT|EXACTLY> count <OBO|BULK>.
+    let [selector, count, ordering] = &command[5..] else {
+        return Err(protocol::error("syntax error"));
+    };
+    if selector.eq_ignore_ascii_case(b"EXACTLY") {
+        options.exactly = true;
+    } else if !selector.eq_ignore_ascii_case(b"COUNT") {
+        return Err(protocol::error("syntax error"));
+    }
+    options.count = match protocol::parse_int(count) {
+        Some(value) if value > 0 => value as usize,
+        _ => return Err(protocol::error("count should be greater than 0")),
+    };
+    if ordering.eq_ignore_ascii_case(b"OBO") {
+        options.one_by_one = true;
+    } else if !ordering.eq_ignore_ascii_case(b"BULK") {
+        return Err(protocol::error("syntax error"));
+    }
+    Ok(options)
+}
+
+/// Moves a batch under one lock. Every check happens before the first change.
+fn move_many(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    let options = match movem_options(command) {
+        Ok(options) => options,
+        Err(error) => return error,
+    };
+    let nothing = || b"*-1\r\n".to_vec();
+    let source = &command[1];
+    let destination = &command[2];
+    let mut entries = store.entries.lock().unwrap();
+    remove_expired(&mut entries, source);
+    remove_expired(&mut entries, destination);
+    let available = match entries.get(source).map(|entry| &entry.value) {
+        Some(Value::List(items)) => items.len(),
+        Some(_) => return wrong_type(),
+        None => 0,
+    };
+    if available == 0 || (options.exactly && available < options.count) {
+        return nothing();
+    }
+    if entries
+        .get(destination)
+        .is_some_and(|entry| !matches!(entry.value, Value::List(_)))
+    {
+        return wrong_type();
+    }
+    let moving = options.count.min(available);
+    let Some(Entry {
+        value: Value::List(items),
+        ..
+    }) = entries.get_mut(source)
+    else {
+        return nothing();
+    };
+    // `values` holds the block as it will read, left to right, in the destination.
+    let mut values: Vec<Vec<u8>> = if options.from_left {
+        items.drain(..moving).collect()
+    } else {
+        items.drain(items.len() - moving..).rev().collect()
+    };
+    let reverse = if options.one_by_one {
+        options.to_left
+    } else {
+        !options.from_left
+    };
+    if reverse {
+        values.reverse();
+    }
+    // A rotation keeps its key, and so its TTL.
+    if items.is_empty() && source != destination {
+        entries.remove(source);
+    }
+    let destination_entry = entries.get_or_insert_with(destination.clone(), || Entry {
+        value: Value::List(VecDeque::new()),
+        expires_at: None,
+    });
+    let Value::List(items) = &mut destination_entry.value else {
+        unreachable!("destination type was checked above")
+    };
+    if options.to_left {
+        for value in values.iter().rev() {
+            items.push_front(value.clone());
+        }
+    } else {
+        items.extend(values.iter().cloned());
+    }
+    mark_modified(store, source);
+    mark_modified(store, destination);
+    store.changed.notify_all();
+    protocol::array(&values)
+}
+
 struct PosOptions {
     rank: i64,
     count: Option<usize>,
@@ -324,6 +450,9 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
     }
     if matches!(kind, Command::Rpop) {
         return Some(pop(command, store));
+    }
+    if matches!(kind, Command::Movem) {
+        return Some(move_many(command, store));
     }
     if matches!(kind, Command::Pos) {
         let options = match pos_options(command) {
@@ -512,6 +641,6 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             }
             integer(remove.len())
         }
-        Command::Rpop | Command::Move | Command::Rpoplpush => unreachable!(),
+        Command::Rpop | Command::Move | Command::Movem | Command::Rpoplpush => unreachable!(),
     })
 }

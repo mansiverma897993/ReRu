@@ -20,6 +20,8 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added nonblocking `LMOVEM` for atomic batch moves between lists, with
+  `COUNT`, `EXACTLY`, `OBO` and `BULK`. `BLMOVEM` is not implemented.
 - Added `XGROUP HELP` and `XINFO HELP`, listing the stream syntax ReRu supports.
 - Added the `commandstats` section to `INFO`, with calls, execution time,
   rejected calls and failed calls per command and subcommand. It is included in

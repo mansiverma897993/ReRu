@@ -535,6 +535,7 @@ impl Eviction {
             || name.eq_ignore_ascii_case(b"ZRANGESTORE")
             || name.eq_ignore_ascii_case(b"GEOSEARCHSTORE")
             || name.eq_ignore_ascii_case(b"LMOVE")
+            || name.eq_ignore_ascii_case(b"LMOVEM")
             || name.eq_ignore_ascii_case(b"RPOPLPUSH")
             || name.eq_ignore_ascii_case(b"BLMOVE")
             || name.eq_ignore_ascii_case(b"BRPOPLPUSH")
