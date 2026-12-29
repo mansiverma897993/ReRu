@@ -13,6 +13,7 @@ enum Command {
     MSetNx,
     Append,
     StrLen,
+    Digest,
     SetNx,
     SetEx,
     PSetEx,
@@ -38,6 +39,7 @@ fn parse(name: &[u8]) -> Option<Command> {
         (b"MSETNX", MSetNx),
         (b"APPEND", Append),
         (b"STRLEN", StrLen),
+        (b"DIGEST", Digest),
         (b"SETNX", SetNx),
         (b"SETEX", SetEx),
         (b"PSETEX", PSetEx),
@@ -60,7 +62,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     parse(&command[0]).map(|kind| match kind {
         Command::Set => command.len() >= 3,
         Command::GetEx => command.len() >= 2,
-        Command::GetDel | Command::StrLen => command.len() == 2,
+        Command::GetDel | Command::StrLen | Command::Digest => command.len() == 2,
         Command::MGet => command.len() >= 2,
         Command::MSet | Command::MSetNx => command.len() >= 3 && command.len() % 2 == 1,
         Command::Append => command.len() == 3,
@@ -849,6 +851,18 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
                 Some(Value::String(value)) => format!(":{}\r\n", value.len()).into_bytes(),
                 Some(_) => wrong_type(),
                 None => b":0\r\n".to_vec(),
+            }
+        }
+        Command::Digest => {
+            let mut entries = store.entries.lock().unwrap();
+            remove_expired(&mut entries, &command[1]);
+            match entries.get(&command[1]).map(|entry| &entry.value) {
+                Some(Value::String(value)) => {
+                    let digest = format!("{:016x}", crate::xxh3::xxh3_64(value));
+                    format!("${}\r\n{}\r\n", digest.len(), digest).into_bytes()
+                }
+                Some(_) => wrong_type(),
+                None => b"$-1\r\n".to_vec(),
             }
         }
         Command::Append => {

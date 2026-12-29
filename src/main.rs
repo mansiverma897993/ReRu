@@ -6,6 +6,7 @@ mod arrays;
 mod auth;
 mod bitmaps;
 mod cache;
+mod xxh3;
 mod clients;
 mod cluster;
 mod collections;
