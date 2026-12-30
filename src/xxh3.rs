@@ -81,8 +81,8 @@ fn mix16b(input: &[u8], secret: &[u8], seed: u64) -> u64 {
 fn len_0to16(input: &[u8], seed: u64) -> u64 {
     let len = input.len();
     if len > 8 {
-        let bitflip = (read_le64(&DEFAULT_SECRET, 24) ^ read_le64(&DEFAULT_SECRET, 32))
-            .wrapping_add(seed);
+        let bitflip =
+            (read_le64(&DEFAULT_SECRET, 24) ^ read_le64(&DEFAULT_SECRET, 32)).wrapping_add(seed);
         let input_lo = read_le64(input, 0);
         let input_hi = read_le64(input, len - 8);
         let lo = input_lo ^ bitflip;
@@ -90,13 +90,16 @@ fn len_0to16(input: &[u8], seed: u64) -> u64 {
         let acc = (len as u64)
             .wrapping_add(lo.swap_bytes())
             .wrapping_add(hi)
-            .wrapping_add(((lo as u128).wrapping_mul(hi as u128) >> 64) as u64 ^ ((lo as u128).wrapping_mul(hi as u128) as u64));
+            .wrapping_add(
+                ((lo as u128).wrapping_mul(hi as u128) >> 64) as u64
+                    ^ ((lo as u128).wrapping_mul(hi as u128) as u64),
+            );
         return avalanche(acc);
     }
     if len >= 4 {
         let seed_mod = seed ^ ((seed as u32).swap_bytes() as u64) << 32;
-        let bitflip = (read_le64(&DEFAULT_SECRET, 8) ^ read_le64(&DEFAULT_SECRET, 16))
-            .wrapping_sub(seed_mod);
+        let bitflip =
+            (read_le64(&DEFAULT_SECRET, 8) ^ read_le64(&DEFAULT_SECRET, 16)).wrapping_sub(seed_mod);
         let in1 = read_le32(input, 0) as u64;
         let in2 = read_le32(input, len - 4) as u64;
         let keyed = (in2.wrapping_add(in1 << 32)) ^ bitflip;
@@ -121,16 +124,32 @@ fn len_17to128(input: &[u8], seed: u64) -> u64 {
         if input.len() > 64 {
             if input.len() > 96 {
                 acc = acc.wrapping_add(mix16b(&input[48..], &DEFAULT_SECRET[96..], seed));
-                acc = acc.wrapping_add(mix16b(&input[input.len() - 64..], &DEFAULT_SECRET[112..], seed));
+                acc = acc.wrapping_add(mix16b(
+                    &input[input.len() - 64..],
+                    &DEFAULT_SECRET[112..],
+                    seed,
+                ));
             }
             acc = acc.wrapping_add(mix16b(&input[32..], &DEFAULT_SECRET[64..], seed));
-            acc = acc.wrapping_add(mix16b(&input[input.len() - 48..], &DEFAULT_SECRET[80..], seed));
+            acc = acc.wrapping_add(mix16b(
+                &input[input.len() - 48..],
+                &DEFAULT_SECRET[80..],
+                seed,
+            ));
         }
         acc = acc.wrapping_add(mix16b(&input[16..], &DEFAULT_SECRET[32..], seed));
-        acc = acc.wrapping_add(mix16b(&input[input.len() - 32..], &DEFAULT_SECRET[48..], seed));
+        acc = acc.wrapping_add(mix16b(
+            &input[input.len() - 32..],
+            &DEFAULT_SECRET[48..],
+            seed,
+        ));
     }
     acc = acc.wrapping_add(mix16b(input, &DEFAULT_SECRET[0..], seed));
-    acc = acc.wrapping_add(mix16b(&input[input.len() - 16..], &DEFAULT_SECRET[16..], seed));
+    acc = acc.wrapping_add(mix16b(
+        &input[input.len() - 16..],
+        &DEFAULT_SECRET[16..],
+        seed,
+    ));
     avalanche(acc)
 }
 
@@ -142,9 +161,17 @@ fn len_129to240(input: &[u8], seed: u64) -> u64 {
     }
     acc = avalanche(acc);
     for i in 8..nb_rounds {
-        acc = acc.wrapping_add(mix16b(&input[i * 16..], &DEFAULT_SECRET[(i - 8) * 16 + 3..], seed));
+        acc = acc.wrapping_add(mix16b(
+            &input[i * 16..],
+            &DEFAULT_SECRET[(i - 8) * 16 + 3..],
+            seed,
+        ));
     }
-    acc = acc.wrapping_add(mix16b(&input[input.len() - 16..], &DEFAULT_SECRET[136 - 17..], seed));
+    acc = acc.wrapping_add(mix16b(
+        &input[input.len() - 16..],
+        &DEFAULT_SECRET[136 - 17..],
+        seed,
+    ));
     avalanche(acc)
 }
 
@@ -198,7 +225,11 @@ fn hash_long_64b(input: &[u8]) -> u64 {
         accumulate_512(&mut acc, stripe, &DEFAULT_SECRET[s * 8..]);
     }
     let last_stripe = &input[input.len() - 64..];
-    accumulate_512(&mut acc, last_stripe, &DEFAULT_SECRET[DEFAULT_SECRET.len() - 64 - 7..]);
+    accumulate_512(
+        &mut acc,
+        last_stripe,
+        &DEFAULT_SECRET[DEFAULT_SECRET.len() - 64 - 7..],
+    );
 
     let mut result = (input.len() as u64).wrapping_mul(PRIME64_1);
     for i in 0..4 {

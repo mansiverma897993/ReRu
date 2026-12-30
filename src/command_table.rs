@@ -301,9 +301,9 @@ fn metadata(name: &str) -> Metadata {
         "asking" => 1,
         "migrate" => -6,
         "command|count" | "client|help" | "client|getname" | "client|id" | "client|info"
-        | "echo" | "select" | "latency|latest" | "get" | "getdel" | "incr" | "decr" | "strlen" | "digest"
-        | "hgetall" | "hlen" | "hkeys" | "hvals" | "scard" | "smembers" | "type" | "ttl"
-        | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
+        | "echo" | "select" | "latency|latest" | "get" | "getdel" | "incr" | "decr" | "strlen"
+        | "digest" | "hgetall" | "hlen" | "hkeys" | "hvals" | "scard" | "smembers" | "type"
+        | "ttl" | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
         | "keys" => 2,
         "vcard" | "vdim" => 2,
         "vrem" => 3,

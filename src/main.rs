@@ -6,7 +6,6 @@ mod arrays;
 mod auth;
 mod bitmaps;
 mod cache;
-mod xxh3;
 mod clients;
 mod cluster;
 mod collections;
@@ -32,6 +31,7 @@ mod stream_groups;
 mod streams;
 mod vector_sets;
 mod waiters;
+mod xxh3;
 
 use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
