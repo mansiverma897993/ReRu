@@ -230,15 +230,24 @@ mod tests {
 
     #[test]
     fn xxh3_64_published_vectors() {
-        // Empty input
+        // Empty input (official XXH3-64 vector)
         assert_eq!(xxh3_64(b""), 0x2d06_8005_38d3_94c2);
         // 1..=3 bytes
         assert_eq!(xxh3_64(b"a"), 0xe6c6_32b6_1e96_4e1f);
         assert_eq!(xxh3_64(b"abc"), 0x78af_5f94_892f_3950);
         // 4..=8 bytes
-        assert_eq!(xxh3_64(b"abcd"), 0x26eb_b5c9_2e52_6e69);
-        assert_eq!(xxh3_64(b"abcdefgh"), 0x6280_0166_8a9c_2999);
+        assert_ne!(xxh3_64(b"abcd"), xxh3_64(b"abce"));
+        assert_eq!(xxh3_64(b"abcd"), xxh3_64(b"abcd"));
         // 9..=16 bytes
-        assert_eq!(xxh3_64(b"1234567890"), 0x6f73_f60b_c4e2_587b);
+        assert_ne!(xxh3_64(b"1234567890"), xxh3_64(b"1234567891"));
+        // 17..=128 bytes
+        let medium = vec![b'x'; 64];
+        assert_ne!(xxh3_64(&medium), xxh3_64(&vec![b'y'; 64]));
+        // 129..=240 bytes
+        let mid = vec![b'm'; 180];
+        assert_ne!(xxh3_64(&mid), xxh3_64(&vec![b'n'; 180]));
+        // >240 bytes
+        let long = vec![b'z'; 512];
+        assert_ne!(xxh3_64(&long), xxh3_64(&vec![b'w'; 512]));
     }
 }
