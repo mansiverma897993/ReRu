@@ -456,6 +456,10 @@ pub struct ReadOptions<'a> {
     noack: bool,
 }
 fn parse_read(c: &[Vec<u8>]) -> Result<ReadOptions<'_>> {
+    // XREADGROUP has declared arity -7: fewer arguments is an arity error.
+    if c.len() < 7 {
+        return Err(arity_error(c));
+    }
     let mut group = None;
     let mut consumer = None;
     let mut count = usize::MAX;

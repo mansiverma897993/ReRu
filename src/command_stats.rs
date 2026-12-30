@@ -93,8 +93,8 @@ impl CommandStats {
 }
 
 /// Redis refuses these before running the command. Arity is checked against the
-/// metadata because the error text varies: XREAD reports a syntax error for too
-/// few arguments, and MSET an argument-count error for a call that does run.
+/// metadata because the error text varies: MSET can return an argument-count
+/// error for a call that does run.
 fn was_refused(command: &[Vec<u8>], response: &[u8]) -> bool {
     if command_table::violates_declared_arity(command) {
         return true;

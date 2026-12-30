@@ -136,6 +136,7 @@ const COMMANDS: &[&str] = &[
     "linsert",
     "llen",
     "lmove",
+    "lmovem",
     "lpop",
     "lpos",
     "lpush",
@@ -347,7 +348,7 @@ fn metadata(name: &str) -> Metadata {
         | "bzpopmin" | "bzpopmax" => -3,
         "subscribe" | "psubscribe" => -2,
         "lmpop" | "zmpop" => -4,
-        "blmpop" | "bzmpop" => -5,
+        "blmpop" | "bzmpop" | "lmovem" => -5,
         "bitop" => -4,
         "bitpos" => -3,
         "xgroup|create" => -5,
@@ -395,7 +396,7 @@ fn metadata(name: &str) -> Metadata {
         | "slowlog|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop" | "bzmpop"
         | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff" | "zinter"
         | "zunion" | "memory" | "xgroup|help" | "xinfo|help" => (0, 0, 0),
-        "copy" | "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush"
+        "copy" | "rename" | "renamenx" | "smove" | "lmove" | "lmovem" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),
         "sunionstore" | "sinterstore" | "sdiffstore" => (1, -1, 1),
@@ -787,6 +788,7 @@ mod tests {
     fn redis_documented_arity_and_key_position_examples_are_correct() {
         for (name, expected) in [
             ("lmove", (5, 1, 2, 1)),
+            ("lmovem", (-5, 1, 2, 1)),
             ("linsert", (5, 1, 1, 1)),
             ("hexists", (3, 1, 1, 1)),
             ("zcount", (4, 1, 1, 1)),

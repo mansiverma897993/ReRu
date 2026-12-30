@@ -25,7 +25,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         // queue_error and execute validate OBJECT and MEMORY subcommands in full.
         Some(true)
     } else if name.eq_ignore_ascii_case(b"SCAN") {
-        Some(command.len() >= 2 && command.len().is_multiple_of(2))
+        Some(command.len() >= 2)
     } else if name.eq_ignore_ascii_case(b"RENAME") || name.eq_ignore_ascii_case(b"RENAMENX") {
         Some(command.len() == 3)
     } else if name.eq_ignore_ascii_case(b"COPY") {
@@ -291,7 +291,8 @@ fn scan(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let mut pattern = None;
     let mut count = 10usize;
     let mut value_type = None;
-    for pair in command[2..].as_chunks::<2>().0 {
+    let (pairs, leftover) = command[2..].as_chunks::<2>();
+    for pair in pairs {
         if pair[0].eq_ignore_ascii_case(b"MATCH") {
             pattern = Some(pair[1].as_slice());
         } else if pair[0].eq_ignore_ascii_case(b"COUNT") {
@@ -308,6 +309,10 @@ fn scan(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         } else {
             return protocol::error("syntax error");
         }
+    }
+    // An option name without its value, such as `SCAN 0 MATCH`.
+    if !leftover.is_empty() {
+        return protocol::error("syntax error");
     }
     let now = Instant::now();
     let entries = store.entries.lock().unwrap();

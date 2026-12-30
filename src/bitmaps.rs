@@ -36,7 +36,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     parse(&command[0]).map(|kind| match kind {
         Command::Set => command.len() == 4,
         Command::Get => command.len() == 3,
-        Command::Count => matches!(command.len(), 2 | 4 | 5),
+        Command::Count => command.len() >= 2,
         Command::Op => command.len() >= 4,
         Command::Pos => (3..=6).contains(&command.len()),
         Command::Field | Command::FieldReadOnly => command.len() >= 2,
@@ -524,6 +524,10 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             )
         }
         Command::Count => {
+            // The count is valid for BITCOUNT's arity; any other count is a syntax error.
+            if !matches!(command.len(), 2 | 4 | 5) {
+                return Some(protocol::error("syntax error"));
+            }
             let width = if command.len() == 5 {
                 match unit(&command[4]) {
                     Ok(value) => value,

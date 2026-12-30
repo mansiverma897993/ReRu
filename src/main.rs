@@ -36,7 +36,7 @@ mod waiters;
 use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -120,6 +120,7 @@ struct SharedStore {
     client_registry: clients::Registry,
     pubsub: pubsub::Hub,
     cluster: Option<cluster::Cluster>,
+    bound_address: SocketAddr,
 }
 
 #[derive(Default)]
@@ -1133,6 +1134,12 @@ struct XReadOptions<'a> {
 }
 
 fn parse_xread(command: &[Vec<u8>]) -> Result<XReadOptions<'_>, Vec<u8>> {
+    // XREAD has declared arity -4: fewer arguments is an arity error.
+    if command.len() < 4 {
+        return Err(protocol::error(
+            "wrong number of arguments for 'xread' command",
+        ));
+    }
     let mut index = 1;
     let mut count = usize::MAX;
     let mut block = None;
@@ -1770,7 +1777,10 @@ fn execute_command(
             }
         }
     } else if command[0].eq_ignore_ascii_case(b"XTRIM") {
-        if !(command.len() == 4 || (command.len() == 5 && command[3] == b"=")) {
+        // XTRIM has declared arity -4: fewer arguments is an arity error.
+        if command.len() < 4 {
+            protocol::error("wrong number of arguments for 'xtrim' command")
+        } else if !(command.len() == 4 || (command.len() == 5 && command[3] == b"=")) {
             protocol::error("syntax error")
         } else {
             let threshold = &command[command.len() - 1];
@@ -2587,6 +2597,7 @@ fn main() -> io::Result<()> {
         HashMap::new()
     };
     let store: Store = Arc::new(SharedStore {
+        bound_address: bound,
         entries: Mutex::new(entries.into()),
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),

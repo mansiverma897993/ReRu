@@ -297,6 +297,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 b"slowlog-log-slower-than".as_slice(),
                 store.slowlog.threshold_us().to_string(),
             ),
+            (b"port".as_slice(), store.bound_address.port().to_string()),
+            (b"bind".as_slice(), store.bound_address.ip().to_string()),
         ] {
             if command[2..]
                 .iter()
@@ -535,6 +537,7 @@ impl Eviction {
             || name.eq_ignore_ascii_case(b"ZRANGESTORE")
             || name.eq_ignore_ascii_case(b"GEOSEARCHSTORE")
             || name.eq_ignore_ascii_case(b"LMOVE")
+            || name.eq_ignore_ascii_case(b"LMOVEM")
             || name.eq_ignore_ascii_case(b"RPOPLPUSH")
             || name.eq_ignore_ascii_case(b"BLMOVE")
             || name.eq_ignore_ascii_case(b"BRPOPLPUSH")
