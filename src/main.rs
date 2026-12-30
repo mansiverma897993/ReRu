@@ -423,12 +423,18 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
         return response;
     }
 
-    let before = store.entries.lock().unwrap().clone();
-    let before_bytes = eviction::dataset_bytes(&before);
+    let (before_bytes, before) = {
+        let mut entries = store.entries.lock().unwrap();
+        (entries.logical_bytes_at(Instant::now()), entries.clone())
+    };
     *store.staged_keys.lock().unwrap() = Some(HashSet::new());
     let response = execute_command(command, store, allow_blocking, None);
     record_write(store, command, &response);
-    let after_bytes = eviction::dataset_bytes(&store.entries.lock().unwrap());
+    let after_bytes = store
+        .entries
+        .lock()
+        .unwrap()
+        .logical_bytes_at(Instant::now());
     let failed = response.starts_with(b"-");
     let overflow = !failed
         && if importing && settings.policy.is_allkeys() {
@@ -620,19 +626,16 @@ fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
 }
 
 fn remove_expired(store: &mut Dataset, key: &[u8]) {
-    if store.get(key).is_some_and(|entry| {
-        entry
-            .expires_at
-            .is_some_and(|expiry| Instant::now() >= expiry.at)
-    }) {
+    let now = Instant::now();
+    let Some(entry) = store.get(key) else { return };
+    if entry.expires_at.is_some_and(|expiry| now >= expiry.at) {
         store.remove(key);
-    } else if let Some(Entry {
-        value: Value::Hash(hash),
-        ..
-    }) = store.get_mut(key)
+    } else if matches!(&entry.value, Value::Hash(hash) if hash.next_deadline().is_some_and(|at| at <= now))
     {
-        if hash.prune(Instant::now()) > 0 && hash.is_empty() {
-            store.remove(key);
+        if let Value::Hash(hash) = &mut store.get_mut(key).unwrap().value {
+            if hash.prune(now) > 0 && hash.is_empty() {
+                store.remove(key);
+            }
         }
     }
 }

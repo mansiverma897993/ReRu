@@ -12,6 +12,64 @@ fn bulk(value: &[u8]) -> Reply {
     Reply::Bulk(Some(value.to_vec()))
 }
 
+fn check_logical_memory(client: &mut Client, keys: &[&[u8]]) {
+    let mut total = 0;
+    for key in keys {
+        match client.call(&[b"MEMORY", b"USAGE", key]) {
+            Reply::Integer(bytes) => total += bytes,
+            Reply::Bulk(None) => {}
+            reply => panic!("unexpected MEMORY USAGE result: {reply:?}"),
+        }
+    }
+    let Reply::Bulk(Some(info)) = client.call(&[b"INFO", b"memory"]) else {
+        panic!("INFO memory should return a bulk string")
+    };
+    let info = std::str::from_utf8(&info).unwrap();
+    for field in ["used_memory", "reru_estimated_dataset_bytes"] {
+        assert!(
+            info.lines().any(|line| line == format!("{field}:{total}")),
+            "{info}"
+        );
+    }
+}
+
+#[test]
+fn logical_memory_matches_key_sizes_after_transaction_rollback_and_eviction() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    let keys: &[&[u8]] = &[b"a", b"h", b"l", b"new"];
+    assert_eq!(client.call(&[b"SET", b"a", b"short"]), ok());
+    assert_eq!(client.call(&[b"HSET", b"h", b"f", b"v"]), Reply::Integer(1));
+    assert_eq!(client.call(&[b"RPUSH", b"l", b"v"]), Reply::Integer(1));
+    assert_eq!(
+        client.call(&[b"PEXPIRE", b"l", b"60000"]),
+        Reply::Integer(1)
+    );
+    check_logical_memory(&mut client, keys);
+    assert_eq!(
+        client.call(&[b"CONFIG", b"SET", b"maxmemory", b"200"]),
+        ok()
+    );
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(client.call(&[b"HSET", b"h", b"f", &[b'x'; 256]]), queued());
+    assert_eq!(client.call(&[b"SET", b"a", b"x"]), queued());
+    assert_eq!(
+        client.call(&[b"EXEC"]),
+        array(vec![
+            Reply::Error(b"OOM command not allowed when used memory > 'maxmemory'.".to_vec()),
+            ok()
+        ])
+    );
+    assert_eq!(client.call(&[b"HGET", b"h", b"f"]), bulk(b"v"));
+    check_logical_memory(&mut client, keys);
+    assert_eq!(
+        client.call(&[b"CONFIG", b"SET", b"maxmemory-policy", b"volatile-ttl"]),
+        ok()
+    );
+    assert_eq!(client.call(&[b"EXISTS", b"l"]), Reply::Integer(0));
+    check_logical_memory(&mut client, keys);
+}
+
 #[test]
 fn noeviction_rejects_growth_without_changing_data_or_watches() {
     let server = Server::start_with(&["--maxmemory", "220", "--maxmemory-policy", "noeviction"]);

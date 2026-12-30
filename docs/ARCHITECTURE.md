@@ -190,8 +190,15 @@ batches. Reads also prune expired hash fields and check key `expires_at` lazily.
 `--maxmemory`, applies the configured policy. The estimate is not process RSS;
 allocator overhead and connection buffers are excluded. `noeviction` returns an
 error instead of deleting keys. Under `noeviction`, `SET` checks its projected
-growth before mutation. Growing writes still calculate the dataset estimate;
-same-size and shrinking `SET` updates skip that scan.
+growth before mutation. `Dataset` charges inserted and replaced values using the
+same per-entry estimate as `MEMORY USAGE`. An in-place edit is charged when the
+next edit or memory query observes the final value. A deadline-ordered index of
+byte totals excludes expired keys even before physical deletion. Snapshot loading
+rebuilds these totals, and replica deltas update them after persistence succeeds.
+The existing snapshot rollback still copies the dataset for staged writes.
+
+Run `cargo bench --bench core -- bounded_set_growth` to compare the same growing
+`SET` with zero and 10,000 unrelated keys under `noeviction`.
 
 ## Concurrency rules
 

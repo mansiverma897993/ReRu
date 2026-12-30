@@ -450,9 +450,7 @@ pub fn set(command: &[Vec<u8>], store: &Store, maxmemory: usize) -> Vec<u8> {
                 .map_or(0, |entry| eviction::entry_bytes(key, entry));
             let new_bytes = eviction::entry_bytes_with_content(key, command[2].len());
             let growth = new_bytes.saturating_sub(old_bytes);
-            if growth != 0
-                && eviction::dataset_bytes_at(&entries, now).saturating_add(growth) > maxmemory
-            {
+            if growth != 0 && entries.logical_bytes_at(now).saturating_add(growth) > maxmemory {
                 return eviction::oom();
             }
         }

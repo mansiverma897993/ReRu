@@ -158,8 +158,8 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     if wanted(b"memory") {
         let settings = store.eviction.settings();
-        let entries = store.entries.lock().unwrap();
-        let used = dataset_bytes(&entries);
+        let mut entries = store.entries.lock().unwrap();
+        let used = entries.logical_bytes_at(Instant::now());
         let retained_keys = entries.len();
         drop(entries);
         report.push_str(&format!(
@@ -605,11 +605,11 @@ impl Eviction {
         let mut entries = store.entries.lock().unwrap();
         let mut accesses = self.accesses.lock().unwrap();
         accesses.retain(|key, _| entries.contains_key(key));
-        let mut used = dataset_bytes(&entries);
+        let now = Instant::now();
+        let mut used = entries.logical_bytes_at(now);
         if used <= settings.maxmemory {
             return true;
         }
-        let now = Instant::now();
         let random = RandomState::new();
         let mut candidates: Vec<_> = entries
             .iter()
@@ -715,10 +715,7 @@ pub(crate) fn oom() -> Vec<u8> {
     b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
 }
 
-pub fn dataset_bytes(entries: &HashMap<Vec<u8>, Entry>) -> usize {
-    dataset_bytes_at(entries, Instant::now())
-}
-
+#[cfg(test)]
 pub(crate) fn dataset_bytes_at(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> usize {
     entries
         .iter()

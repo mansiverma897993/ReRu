@@ -1,17 +1,74 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use crate::{persistence, Entry};
+use crate::{eviction::entry_bytes, persistence, Entry};
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::{Bound, Deref};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Default)]
 pub(crate) struct Dataset {
     entries: HashMap<Vec<u8>, Entry>,
     // A rollback snapshot shares the index until key membership changes.
     scan: Arc<ScanIndex>,
+    memory: LogicalMemory,
+    // A caller can edit at most one entry through a mutable borrow. Its old
+    // charge has been removed; charge its final value before the next edit
+    // or memory query. This also covers helpers returning nested &mut values.
+    editing: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct LogicalMemory {
+    bytes: u128,
+    // Multiple keys may have the same deadline. Drop each bucket once, even
+    // on replicas, where logically expired entries may stay in the map.
+    deadlines: BTreeMap<Instant, u128>,
+    expired_through: Option<Instant>,
+}
+
+impl LogicalMemory {
+    fn add(&mut self, key: &[u8], entry: &Entry) {
+        let bytes = entry_bytes(key, entry) as u128;
+        if let Some(deadline) = entry.expires_at {
+            if self.expired_through.is_some_and(|now| deadline.at <= now) {
+                return;
+            }
+            *self.deadlines.entry(deadline.at).or_default() += bytes;
+        }
+        self.bytes += bytes;
+    }
+
+    fn remove(&mut self, key: &[u8], entry: &Entry) {
+        let bytes = entry_bytes(key, entry) as u128;
+        if let Some(deadline) = entry.expires_at {
+            if self.expired_through.is_some_and(|now| deadline.at <= now) {
+                return;
+            }
+            let bucket = self.deadlines.get_mut(&deadline.at).unwrap();
+            *bucket -= bytes;
+            if *bucket == 0 {
+                self.deadlines.remove(&deadline.at);
+            }
+        }
+        self.bytes -= bytes;
+    }
+
+    fn live_bytes(&mut self, now: Instant) -> usize {
+        debug_assert!(self.expired_through.is_none_or(|previous| previous <= now));
+        while self
+            .deadlines
+            .first_key_value()
+            .is_some_and(|(at, _)| *at <= now)
+        {
+            let (_, expired) = self.deadlines.pop_first().unwrap();
+            self.bytes -= expired;
+        }
+        self.expired_through = Some(now);
+        usize::try_from(self.bytes).unwrap_or(usize::MAX)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -70,9 +127,25 @@ impl From<HashMap<Vec<u8>, Entry>> for Dataset {
 }
 
 impl Dataset {
+    fn finish_edit(&mut self) {
+        if let Some(key) = self.editing.take() {
+            self.memory.add(&key, &self.entries[&key]);
+        }
+    }
+
+    pub fn logical_bytes_at(&mut self, now: Instant) -> usize {
+        self.finish_edit();
+        self.memory.live_bytes(now)
+    }
+
     pub fn insert(&mut self, key: Vec<u8>, value: Entry) -> Option<Entry> {
+        self.finish_edit();
+        self.memory.add(&key, &value);
         match self.entries.entry(key) {
-            MapEntry::Occupied(mut entry) => Some(entry.insert(value)),
+            MapEntry::Occupied(mut entry) => {
+                self.memory.remove(entry.key(), entry.get());
+                Some(entry.insert(value))
+            }
             MapEntry::Vacant(entry) => {
                 Arc::make_mut(&mut self.scan).insert(entry.key());
                 entry.insert(value);
@@ -86,8 +159,13 @@ impl Dataset {
         key: Vec<u8>,
         create: impl FnOnce() -> Entry,
     ) -> &mut Entry {
+        self.finish_edit();
+        self.editing = Some(key.clone());
         match self.entries.entry(key) {
-            MapEntry::Occupied(entry) => entry.into_mut(),
+            MapEntry::Occupied(entry) => {
+                self.memory.remove(entry.key(), entry.get());
+                entry.into_mut()
+            }
             MapEntry::Vacant(entry) => {
                 let value = create();
                 Arc::make_mut(&mut self.scan).insert(entry.key());
@@ -97,16 +175,26 @@ impl Dataset {
     }
 
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        if self.editing.as_deref() != Some(key) {
+            self.finish_edit();
+            let entry = self.entries.get(key)?;
+            self.memory.remove(key, entry);
+            self.editing = Some(key.to_vec());
+        }
         self.entries.get_mut(key)
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
+        self.finish_edit();
         let entry = self.entries.remove(key)?;
+        self.memory.remove(key, &entry);
         Arc::make_mut(&mut self.scan).remove(key);
         Some(entry)
     }
 
     pub fn clear(&mut self) {
+        self.editing = None;
+        self.memory = LogicalMemory::default();
         self.entries.clear();
         let scan = Arc::make_mut(&mut self.scan);
         scan.tokens.clear();
@@ -128,8 +216,11 @@ impl Dataset {
                 false
             }
         });
-        for key in entries.keys() {
+        self.editing = None;
+        self.memory = LogicalMemory::default();
+        for (key, entry) in &entries {
             scan.sync(key, true);
+            self.memory.add(key, entry);
         }
         self.entries = entries;
     }
@@ -147,15 +238,14 @@ impl Dataset {
         mut changes: HashMap<Vec<u8>, Entry>,
         snapshot_path: Option<&Path>,
     ) -> io::Result<()> {
+        self.finish_edit();
         let mut previous = Vec::new();
         for key in changed_keys {
             let old = match changes.remove_entry(key) {
                 Some((key, entry)) => self.entries.insert(key, entry),
                 None => self.entries.remove(key),
             };
-            if snapshot_path.is_some() {
-                previous.push((key, old));
-            }
+            previous.push((key, old));
         }
         if let Some(path) = snapshot_path {
             if let Err(error) =
@@ -176,9 +266,105 @@ impl Dataset {
         }
         // A failed disk write leaves both the entries and their tokens intact.
         let scan = Arc::make_mut(&mut self.scan);
-        for key in changed_keys {
-            scan.sync(key, self.entries.contains_key(key));
+        for (key, old) in previous {
+            if let Some(old) = old {
+                self.memory.remove(key, &old);
+            }
+            let new = self.entries.get(key);
+            if let Some(entry) = new {
+                self.memory.add(key, entry);
+            }
+            scan.sync(key, new.is_some());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{eviction::dataset_bytes_at, Deadline, Value};
+    use std::time::Duration;
+
+    fn string(bytes: &[u8], expires_at: Option<Instant>) -> Entry {
+        Entry {
+            value: Value::String(bytes.to_vec()),
+            expires_at: expires_at.map(|at| Deadline { at, unix_ms: 0 }),
+        }
+    }
+
+    fn check(dataset: &mut Dataset, now: Instant) {
+        assert_eq!(
+            dataset.logical_bytes_at(now),
+            dataset_bytes_at(dataset, now)
+        );
+    }
+
+    #[test]
+    fn logical_bytes_follow_edits_and_expiry_before_physical_removal() {
+        let mut dataset = Dataset::default();
+        let start = Instant::now();
+        let early = start + Duration::from_secs(1);
+        let late = start + Duration::from_secs(2);
+        dataset.insert(b"a".to_vec(), string(b"one", Some(early)));
+        dataset.insert(b"b".to_vec(), string(b"larger", Some(early)));
+        dataset
+            .get_or_insert_with(b"c".to_vec(), || string(b"", None))
+            .value = Value::List([b"member".to_vec()].into());
+        check(&mut dataset, start);
+        dataset
+            .get_mut(b"b")
+            .unwrap()
+            .expires_at
+            .as_mut()
+            .unwrap()
+            .at = late;
+        check(&mut dataset, early);
+        assert_eq!(dataset.len(), 3);
+        // Editing a logically expired replica entry can make it live again.
+        dataset.get_mut(b"a").unwrap().expires_at = None;
+        check(&mut dataset, early);
+        dataset
+            .get_or_insert_with(b"c".to_vec(), || unreachable!())
+            .value = Value::String(b"overwritten".to_vec());
+        check(&mut dataset, late);
+        dataset.remove(b"b");
+        dataset.remove(b"absent");
+        dataset.insert(b"a".to_vec(), string(b"old deadline", Some(early)));
+        check(&mut dataset, late);
+        dataset.clear();
+        check(&mut dataset, late);
+    }
+
+    #[test]
+    fn replica_accounting_changes_only_when_the_delta_is_committed() {
+        let now = Instant::now();
+        let a = b"a".to_vec();
+        let b = b"b".to_vec();
+        let c = b"c".to_vec();
+        let mut dataset = Dataset::from(HashMap::from([
+            (a.clone(), string(b"first", None)),
+            (b.clone(), string(b"second", None)),
+        ]));
+        dataset.get_mut(&b).unwrap().value = Value::String(b"edited".to_vec());
+        let keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+        let changes = HashMap::from([
+            (a.clone(), string(b"larger than before", None)),
+            (c.clone(), string(b"new", None)),
+        ]);
+        // A regular file can't be the parent directory of a snapshot.
+        let invalid = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("Cargo.toml")
+            .join("snapshot");
+        assert!(dataset
+            .apply_delta(&keys, changes.clone(), Some(&invalid))
+            .is_err());
+        assert!(dataset.contains_key(&b) && !dataset.contains_key(&c));
+        check(&mut dataset, now);
+        dataset.apply_delta(&keys, changes, None).unwrap();
+        assert!(!dataset.contains_key(&b) && dataset.contains_key(&c));
+        check(&mut dataset, now);
+        dataset.replace(HashMap::from([(a, string(b"reload", None))]));
+        check(&mut dataset, now);
     }
 }
