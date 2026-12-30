@@ -180,5 +180,53 @@ fn bounded_set_growth(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, core_commands, bounded_set_growth);
+fn alternating_list_push(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("alternating_list_push");
+    for size in [0, 100_000] {
+        let server = Server::start();
+        let mut client = Client::new(&server);
+        for key in [b"a", b"b"] {
+            let mut batch = vec![b"RPUSH".as_slice(), key];
+            batch.extend(std::iter::repeat_n(b"x".as_slice(), 500));
+            for chunk in 1..=size / 500 {
+                assert_eq!(client.call(&batch), integer(chunk * 500));
+            }
+        }
+        let push = [b"RPUSH".as_slice(), b"a", b"x"];
+        let push_other = [b"RPUSH".as_slice(), b"b", b"x"];
+        let commands: Vec<&[&[u8]]> = [push.as_slice(), push_other.as_slice()].repeat(100);
+        let pops = [
+            [b"RPOP".as_slice(), b"a", b"100"],
+            [b"RPOP".as_slice(), b"b", b"100"],
+        ];
+        group.bench_function(size.to_string(), |bencher| {
+            bencher.iter_custom(|iterations| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    let start = Instant::now();
+                    client.send_pipeline(&commands);
+                    for step in 0..200 {
+                        assert_eq!(client.read(), integer(size + step / 2 + 1));
+                    }
+                    elapsed += start.elapsed();
+                    for pop in &pops {
+                        assert_eq!(
+                            client.call(pop),
+                            array((0..100).map(|_| bulk(b"x")).collect())
+                        );
+                    }
+                }
+                elapsed
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    core_commands,
+    bounded_set_growth,
+    alternating_list_push
+);
 criterion_main!(benches);

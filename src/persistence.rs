@@ -101,7 +101,7 @@ fn encode_entries<'a>(
                     &mut output,
                     u64::try_from(items.len()).map_err(|_| invalid())?,
                 );
-                for item in items {
+                for item in items.iter() {
                     put_bytes(&mut output, item)?;
                 }
             }

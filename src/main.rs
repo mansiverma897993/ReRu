@@ -45,7 +45,7 @@ use waiters::{Interest, Waiter};
 #[derive(Clone)]
 enum Value {
     String(Vec<u8>),
-    List(VecDeque<Vec<u8>>),
+    List(list_ops::List),
     Stream(streams::Stream),
     Hash(collections::HashValue),
     Set(HashSet<Vec<u8>>),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{mark_modified, protocol, remove_expired, Entry, Store, Value};
-use std::collections::VecDeque;
+mod list_value;
+pub(crate) use list_value::List;
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -206,7 +207,7 @@ fn move_item(command: &[Vec<u8>], store: &Store, legacy: bool) -> Vec<u8> {
         entries.remove(source);
     }
     let destination_entry = entries.get_or_insert_with(destination.clone(), || Entry {
-        value: Value::List(VecDeque::new()),
+        value: Value::List(List::default()),
         expires_at: None,
     });
     let Value::List(items) = &mut destination_entry.value else {
@@ -327,7 +328,7 @@ fn move_many(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         entries.remove(source);
     }
     let destination_entry = entries.get_or_insert_with(destination.clone(), || Entry {
-        value: Value::List(VecDeque::new()),
+        value: Value::List(List::default()),
         expires_at: None,
     });
     let Value::List(items) = &mut destination_entry.value else {
@@ -393,7 +394,7 @@ fn pos_options(command: &[Vec<u8>]) -> Result<PosOptions, Vec<u8>> {
     Ok(options)
 }
 
-fn pos(command: &[Vec<u8>], items: Option<&VecDeque<Vec<u8>>>, options: PosOptions) -> Vec<u8> {
+fn pos(command: &[Vec<u8>], items: Option<&List>, options: PosOptions) -> Vec<u8> {
     let PosOptions {
         rank,
         count,
@@ -533,7 +534,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             let Some(at) = index(at, items.len()) else {
                 return Some(protocol::error("index out of range"));
             };
-            items[at] = command[3].clone();
+            items.set(at, command[3].clone());
             mark_modified(store, key);
             b"+OK\r\n".to_vec()
         }
@@ -566,7 +567,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             if to < from as i128 {
                 entries.remove(key);
             } else {
-                items.truncate(to as usize + 1);
+                items.drain(to as usize + 1..);
                 items.drain(..from);
             }
             mark_modified(store, key);

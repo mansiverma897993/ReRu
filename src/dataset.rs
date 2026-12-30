@@ -14,10 +14,9 @@ pub(crate) struct Dataset {
     // A rollback snapshot shares the index until key membership changes.
     scan: Arc<ScanIndex>,
     memory: LogicalMemory,
-    // A caller can edit at most one entry through a mutable borrow. Its old
-    // charge has been removed; charge its final value before the next edit
-    // or memory query. This also covers helpers returning nested &mut values.
-    editing: Option<Vec<u8>>,
+    // Values edited through &mut are charged once at the next memory query.
+    // Repeated edits between queries only need the original and final sizes.
+    edited: HashSet<Vec<u8>>,
 }
 
 #[derive(Clone, Default)]
@@ -127,23 +126,20 @@ impl From<HashMap<Vec<u8>, Entry>> for Dataset {
 }
 
 impl Dataset {
-    fn finish_edit(&mut self) {
-        if let Some(key) = self.editing.take() {
+    pub fn logical_bytes_at(&mut self, now: Instant) -> usize {
+        for key in self.edited.drain() {
             self.memory.add(&key, &self.entries[&key]);
         }
-    }
-
-    pub fn logical_bytes_at(&mut self, now: Instant) -> usize {
-        self.finish_edit();
         self.memory.live_bytes(now)
     }
 
     pub fn insert(&mut self, key: Vec<u8>, value: Entry) -> Option<Entry> {
-        self.finish_edit();
         self.memory.add(&key, &value);
         match self.entries.entry(key) {
             MapEntry::Occupied(mut entry) => {
-                self.memory.remove(entry.key(), entry.get());
+                if !self.edited.remove(entry.key()) {
+                    self.memory.remove(entry.key(), entry.get());
+                }
                 Some(entry.insert(value))
             }
             MapEntry::Vacant(entry) => {
@@ -159,11 +155,15 @@ impl Dataset {
         key: Vec<u8>,
         create: impl FnOnce() -> Entry,
     ) -> &mut Entry {
-        self.finish_edit();
-        self.editing = Some(key.clone());
+        let was_clean = !self.edited.contains(&key);
+        if was_clean {
+            self.edited.insert(key.clone());
+        }
         match self.entries.entry(key) {
             MapEntry::Occupied(entry) => {
-                self.memory.remove(entry.key(), entry.get());
+                if was_clean {
+                    self.memory.remove(entry.key(), entry.get());
+                }
                 entry.into_mut()
             }
             MapEntry::Vacant(entry) => {
@@ -175,25 +175,25 @@ impl Dataset {
     }
 
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
-        if self.editing.as_deref() != Some(key) {
-            self.finish_edit();
-            let entry = self.entries.get(key)?;
+        let entry = self.entries.get_mut(key)?;
+        if !self.edited.contains(key) {
             self.memory.remove(key, entry);
-            self.editing = Some(key.to_vec());
+            self.edited.insert(key.to_vec());
         }
-        self.entries.get_mut(key)
+        Some(entry)
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
-        self.finish_edit();
         let entry = self.entries.remove(key)?;
-        self.memory.remove(key, &entry);
+        if !self.edited.remove(key) {
+            self.memory.remove(key, &entry);
+        }
         Arc::make_mut(&mut self.scan).remove(key);
         Some(entry)
     }
 
     pub fn clear(&mut self) {
-        self.editing = None;
+        self.edited.clear();
         self.memory = LogicalMemory::default();
         self.entries.clear();
         let scan = Arc::make_mut(&mut self.scan);
@@ -216,7 +216,7 @@ impl Dataset {
                 false
             }
         });
-        self.editing = None;
+        self.edited.clear();
         self.memory = LogicalMemory::default();
         for (key, entry) in &entries {
             scan.sync(key, true);
@@ -238,7 +238,6 @@ impl Dataset {
         mut changes: HashMap<Vec<u8>, Entry>,
         snapshot_path: Option<&Path>,
     ) -> io::Result<()> {
-        self.finish_edit();
         let mut previous = Vec::new();
         for key in changed_keys {
             let old = match changes.remove_entry(key) {
@@ -268,7 +267,9 @@ impl Dataset {
         let scan = Arc::make_mut(&mut self.scan);
         for (key, old) in previous {
             if let Some(old) = old {
-                self.memory.remove(key, &old);
+                if !self.edited.remove(key) {
+                    self.memory.remove(key, &old);
+                }
             }
             let new = self.entries.get(key);
             if let Some(entry) = new {
@@ -310,7 +311,7 @@ mod tests {
         dataset.insert(b"b".to_vec(), string(b"larger", Some(early)));
         dataset
             .get_or_insert_with(b"c".to_vec(), || string(b"", None))
-            .value = Value::List([b"member".to_vec()].into());
+            .value = Value::List(vec![b"member".to_vec()].into());
         check(&mut dataset, start);
         dataset
             .get_mut(b"b")

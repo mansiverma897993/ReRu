@@ -422,6 +422,15 @@ impl Eviction {
 
     pub fn update(&self, settings: Settings, store: &Store) {
         *self.settings.lock().unwrap() = settings;
+        if settings.maxmemory != 0 {
+            // Settle earlier edits while configuring the limit, so the next
+            // bounded write pays only for changes since it was enabled.
+            store
+                .entries
+                .lock()
+                .unwrap()
+                .logical_bytes_at(Instant::now());
+        }
         self.evict(store);
     }
 
@@ -675,7 +684,7 @@ impl Eviction {
 pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
     let content = match &entry.value {
         Value::String(bytes) => bytes.len(),
-        Value::List(items) => items.iter().map(|item| item.len() + 16).sum(),
+        Value::List(items) => items.estimated_bytes(),
         Value::Stream(stream) => {
             stream
                 .entries

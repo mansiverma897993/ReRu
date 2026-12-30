@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn large_values_are_chunked_below_the_replay_limit() {
-        let mut items = std::collections::VecDeque::new();
+        let mut items = crate::list_ops::List::default();
         for _ in 0..8 {
             items.push_back(vec![b'x'; 9 * 1024 * 1024]);
         }

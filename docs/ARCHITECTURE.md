@@ -37,7 +37,7 @@ thread per connection. See [Project status](../README.md#project-status).
 ```rust
 enum Value {
     String(Vec<u8>),
-    List(VecDeque<Vec<u8>>),
+    List(list_ops::List),
     Stream(streams::Stream),
     Hash(collections::HashValue),
     Set(HashSet<Vec<u8>>),
@@ -47,8 +47,8 @@ enum Value {
 }
 ```
 
-Lists use `VecDeque`, so `LPUSH` and `LPOP` are O(1) at both ends instead of
-copying the whole list.
+Lists use a `VecDeque` and count payload bytes as members change. A push or pop
+at either end updates the estimate in constant time per member.
 
 ```rust
 struct Entry {
@@ -191,8 +191,9 @@ batches. Reads also prune expired hash fields and check key `expires_at` lazily.
 allocator overhead and connection buffers are excluded. `noeviction` returns an
 error instead of deleting keys. Under `noeviction`, `SET` checks its projected
 growth before mutation. `Dataset` charges inserted and replaced values using the
-same per-entry estimate as `MEMORY USAGE`. An in-place edit is charged when the
-next edit or memory query observes the final value. A deadline-ordered index of
+same per-entry estimate as `MEMORY USAGE`. Edits through mutable references
+are grouped by key until the next memory query, which charges their final
+values. Enabling a limit settles prior edits. A deadline-ordered index of
 byte totals excludes expired keys even before physical deletion. Snapshot loading
 rebuilds these totals, and replica deltas update them after persistence succeeds.
 The existing snapshot rollback still copies the dataset for staged writes.
