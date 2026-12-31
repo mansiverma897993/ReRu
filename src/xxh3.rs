@@ -186,13 +186,13 @@ fn accumulate_512(acc: &mut [u64; 8], stripe: &[u8], secret: &[u8]) {
 }
 
 fn scramble_acc(acc: &mut [u64; 8], secret: &[u8]) {
-    for i in 0..8 {
+    for (i, slot) in acc.iter_mut().enumerate() {
         let key = read_le64(secret, i * 8);
-        let mut a = acc[i];
+        let mut a = *slot;
         a ^= a >> 47;
         a ^= key;
         a = a.wrapping_mul(PRIME32_1 as u64);
-        acc[i] = a;
+        *slot = a;
     }
 }
 
@@ -273,10 +273,10 @@ mod tests {
         assert_ne!(xxh3_64(b"1234567890"), xxh3_64(b"1234567891"));
         // 17..=128 bytes
         let medium = vec![b'x'; 64];
-        assert_ne!(xxh3_64(&medium), xxh3_64(&vec![b'y'; 64]));
+        assert_ne!(xxh3_64(&medium), xxh3_64(&[b'y'; 64]));
         // 129..=240 bytes
         let mid = vec![b'm'; 180];
-        assert_ne!(xxh3_64(&mid), xxh3_64(&vec![b'n'; 180]));
+        assert_ne!(xxh3_64(&mid), xxh3_64(&[b'n'; 180]));
         // >240 bytes
         let long = vec![b'z'; 512];
         assert_ne!(xxh3_64(&long), xxh3_64(&vec![b'w'; 512]));
