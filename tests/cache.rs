@@ -885,3 +885,50 @@ fn getex_validates_expiry_after_the_key_lookup() {
     );
     assert_eq!(c.call(&[b"TTL", b"k"]), integer(10));
 }
+
+#[test]
+fn digest_handles_empty_short_long_binary_missing_expired_and_wrong_type() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+
+    // Missing key returns nil bulk string.
+    assert_eq!(c.call(&[b"DIGEST", b"missing"]), Reply::Bulk(None));
+
+    // Empty, short, 9-16 byte, 17-128, 129-240 and long values match Redis XXH3-64.
+    let long_512 = vec![b'z'; 512];
+    let long_2000 = vec![b'z'; 2000];
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"", b"2d06800538d394c2"),
+        (b"a", b"e6c632b61e964e1f"),
+        (b"abc", b"78af5f94892f3950"),
+        (b"abcd", b"6497a96f53a89890"),
+        (b"123456789", b"72dcb18b67a17dff"),
+        (b"1234567890", b"80048550fad2b420"),
+        (&[b'x'; 16], b"df76ff0d7f0d9edf"),
+        (&[b'x'; 64], b"269cb9f6acf81244"),
+        (&[b'm'; 180], b"9fb34672b38c3abe"),
+        (long_512.as_slice(), b"8421bafb2300a34b"),
+        (long_2000.as_slice(), b"c38c8a2e28e42925"),
+    ];
+    for &(value, expected) in cases {
+        assert_eq!(c.call(&[b"SET", b"k", value]), ok());
+        assert_eq!(c.call(&[b"DIGEST", b"k"]), bulk(expected));
+    }
+
+    // Binary value with null bytes and high bytes.
+    let binary: &[u8] = b"\x00\xff\x01\x02\xfe\x80\x7f\x00\x09\x0a";
+    assert_eq!(c.call(&[b"SET", b"bin", binary]), ok());
+    assert_eq!(c.call(&[b"DIGEST", b"bin"]), bulk(b"1dc62122905616c9"));
+
+    // Expired key returns nil bulk string.
+    assert_eq!(c.call(&[b"SET", b"expiring", b"value", b"PX", b"10"]), ok());
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(c.call(&[b"DIGEST", b"expiring"]), Reply::Bulk(None));
+
+    // Wrong type returns WRONGTYPE.
+    assert_eq!(c.call(&[b"RPUSH", b"list", b"a"]), integer(1));
+    assert_eq!(
+        c.call(&[b"DIGEST", b"list"]),
+        Reply::Error(b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec())
+    );
+}

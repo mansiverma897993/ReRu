@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! In-house XXH3-64 implementation from the public xxHash specification.
 
 const PRIME32_1: u32 = 0x9E37_79B1;
@@ -81,19 +82,19 @@ fn mix16b(input: &[u8], secret: &[u8], seed: u64) -> u64 {
 fn len_0to16(input: &[u8], seed: u64) -> u64 {
     let len = input.len();
     if len > 8 {
-        let bitflip =
+        let bitflip_lo =
             (read_le64(&DEFAULT_SECRET, 24) ^ read_le64(&DEFAULT_SECRET, 32)).wrapping_add(seed);
+        let bitflip_hi =
+            (read_le64(&DEFAULT_SECRET, 40) ^ read_le64(&DEFAULT_SECRET, 48)).wrapping_sub(seed);
         let input_lo = read_le64(input, 0);
         let input_hi = read_le64(input, len - 8);
-        let lo = input_lo ^ bitflip;
-        let hi = input_hi ^ bitflip;
+        let lo = input_lo ^ bitflip_lo;
+        let hi = input_hi ^ bitflip_hi;
+        let prod = (lo as u128).wrapping_mul(hi as u128);
         let acc = (len as u64)
             .wrapping_add(lo.swap_bytes())
             .wrapping_add(hi)
-            .wrapping_add(
-                ((lo as u128).wrapping_mul(hi as u128) >> 64) as u64
-                    ^ ((lo as u128).wrapping_mul(hi as u128) as u64),
-            );
+            .wrapping_add(((prod >> 64) as u64) ^ (prod as u64));
         return avalanche(acc);
     }
     if len >= 4 {
@@ -261,24 +262,23 @@ mod tests {
 
     #[test]
     fn xxh3_64_published_vectors() {
-        // Empty input (official XXH3-64 vector)
+        // Empty input
         assert_eq!(xxh3_64(b""), 0x2d06_8005_38d3_94c2);
         // 1..=3 bytes
         assert_eq!(xxh3_64(b"a"), 0xe6c6_32b6_1e96_4e1f);
         assert_eq!(xxh3_64(b"abc"), 0x78af_5f94_892f_3950);
         // 4..=8 bytes
-        assert_ne!(xxh3_64(b"abcd"), xxh3_64(b"abce"));
-        assert_eq!(xxh3_64(b"abcd"), xxh3_64(b"abcd"));
+        assert_eq!(xxh3_64(b"abcd"), 0x6497_a96f_53a8_9890);
         // 9..=16 bytes
-        assert_ne!(xxh3_64(b"1234567890"), xxh3_64(b"1234567891"));
+        assert_eq!(xxh3_64(b"123456789"), 0x72dc_b18b_67a1_7dff);
+        assert_eq!(xxh3_64(b"1234567890"), 0x8004_8550_fad2_b420);
+        assert_eq!(xxh3_64(&[b'x'; 16]), 0xdf76_ff0d_7f0d_9edf);
         // 17..=128 bytes
-        let medium = vec![b'x'; 64];
-        assert_ne!(xxh3_64(&medium), xxh3_64(&[b'y'; 64]));
+        assert_eq!(xxh3_64(&[b'x'; 64]), 0x269c_b9f6_acf8_1244);
         // 129..=240 bytes
-        let mid = vec![b'm'; 180];
-        assert_ne!(xxh3_64(&mid), xxh3_64(&[b'n'; 180]));
+        assert_eq!(xxh3_64(&[b'm'; 180]), 0x9fb3_4672_b38c_3abe);
         // >240 bytes
-        let long = vec![b'z'; 512];
-        assert_ne!(xxh3_64(&long), xxh3_64(&vec![b'w'; 512]));
+        assert_eq!(xxh3_64(&[b'z'; 512]), 0x8421_bafb_2300_a34b);
+        assert_eq!(xxh3_64(&[b'z'; 2000]), 0xc38c_8a2e_28e4_2925);
     }
 }

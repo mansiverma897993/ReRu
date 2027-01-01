@@ -23,6 +23,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `DIGEST key` backed by an in-house XXH3-64 implementation (`src/xxh3.rs`),
+  returning a 16-character lowercase hex bulk string for string values, nil for
+  missing or expired keys, and `WRONGTYPE` for non-string keys.
 - Added nonblocking `LMOVEM` for atomic batch moves between lists, with
   `COUNT`, `EXACTLY`, `OBO` and `BULK`. `BLMOVEM` is not implemented.
 - Added `XGROUP HELP` and `XINFO HELP`, listing the stream syntax ReRu supports.
