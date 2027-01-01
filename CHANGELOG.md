@@ -20,6 +20,11 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added startup configuration files via `--config FILE`, using Redis-style
+  keyword arguments with comments and quoted values. Command-line flags
+  override file settings; unknown keywords and invalid values report their
+  configuration line without printing values.
+
 - Added a Criterion benchmark suite for seven core commands over RESP, with a
   CI smoke run and instructions for comparing branches.
 - Added sparse arrays and the `AR*` command family, including independent

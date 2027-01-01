@@ -10,6 +10,7 @@ mod clients;
 mod cluster;
 mod collections;
 mod command_table;
+mod config_file;
 mod connection;
 mod dataset;
 mod eviction;
@@ -2375,7 +2376,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    const USAGE: &str = "usage: reru [--port PORT] [--bind ADDRESS] [--snapshot FILE] [--appendonly FILE] [--dir DIR] [--dbfilename FILE] [--replicaof HOST PORT] [--requirepass PASSWORD | --requirepass-file FILE] [--masterauth PASSWORD | --masterauth-file FILE] [--maxmemory SIZE] [--maxmemory-policy POLICY] [--maxclients COUNT] [--cluster-node ID@IP:PORT@START-END]... [--cluster-state FILE]";
+    const USAGE: &str = "usage: reru [--config FILE] [--port PORT] [--bind ADDRESS] [--snapshot FILE] [--appendonly FILE] [--dir DIR] [--dbfilename FILE] [--replicaof HOST PORT] [--requirepass PASSWORD | --requirepass-file FILE] [--masterauth PASSWORD | --masterauth-file FILE] [--maxmemory SIZE] [--maxmemory-policy POLICY] [--maxclients COUNT] [--cluster-node ID@IP:PORT@START-END]... [--cluster-state FILE]";
     if args.len() == 2 && matches!(args[1].as_str(), "--version" | "-V") {
         println!("ReRu {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -2384,6 +2385,51 @@ fn main() -> io::Result<()> {
         println!("ReRu {}\n{USAGE}\nExperimental Redis-compatible server. See docs/COMPATIBILITY.md for supported behavior.", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let mut config_path = None;
+    let mut cli_arguments = Vec::new();
+    let mut argument_index = 1;
+    while argument_index < args.len() {
+        if args[argument_index] == "--config" {
+            let path = args
+                .get(argument_index + 1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+            if config_path.replace(PathBuf::from(path)).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--config may be specified only once",
+                ));
+            }
+            argument_index += 2;
+        } else if args[argument_index] == "--replicaof" {
+            cli_arguments.push(args[argument_index].clone());
+            if let Some(host) = args.get(argument_index + 1) {
+                cli_arguments.push(host.clone());
+            }
+            if let Some(port) = args.get(argument_index + 2) {
+                cli_arguments.push(port.clone());
+            }
+            argument_index += 3;
+        } else {
+            cli_arguments.push(args[argument_index].clone());
+            if let Some(value) = args.get(argument_index + 1) {
+                cli_arguments.push(value.clone());
+            }
+            argument_index += 2;
+        }
+    }
+    let mut startup_arguments = match config_path {
+        Some(path) => config_file::read(&path)?,
+        None => Vec::new(),
+    };
+    startup_arguments.extend(
+        cli_arguments
+            .into_iter()
+            .map(|value| config_file::Argument {
+                value: value.into_bytes(),
+                line: None,
+            }),
+    );
+
     let mut port = 6379;
     let mut bind_address = String::from("127.0.0.1");
     let mut snapshot_path = None;
@@ -2398,85 +2444,130 @@ fn main() -> io::Result<()> {
     let mut maxmemory_policy = eviction::Policy::NoEviction;
     let mut cluster_nodes = Vec::new();
     let mut cluster_state = None;
-    let mut index = 1;
-    while index < args.len() {
-        let value = args
+    let mut cli_cluster_nodes_seen = false;
+    let mut port_line = None;
+    let mut bind_line = None;
+    let mut snapshot_line = None;
+    let mut aof_line = None;
+    let mut rdb_dir_line = None;
+    let mut rdb_filename_line = None;
+    let mut replicaof_line = None;
+    let mut masterauth_line = None;
+    let mut cluster_nodes_line = None;
+    let mut cluster_state_line = None;
+    let mut index = 0;
+    while index < startup_arguments.len() {
+        let option_argument = &startup_arguments[index];
+        let line = option_argument.line;
+        let option = std::str::from_utf8(&option_argument.value)
+            .map_err(|_| config_file::invalid(line, "invalid startup option"))?;
+        let value_argument = startup_arguments
             .get(index + 1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
-        match args[index].as_str() {
-            "--requirepass" => requirepass = Some(value.as_bytes().to_vec()),
-            "--masterauth" => masterauth = Some(value.as_bytes().to_vec()),
+            .ok_or_else(|| config_file::invalid(line, USAGE))?;
+        let value_bytes = &value_argument.value;
+        let value = || {
+            std::str::from_utf8(value_bytes)
+                .map_err(|_| config_file::invalid(line, "configuration value must be UTF-8"))
+        };
+        match option {
+            "--requirepass" => requirepass = Some(value_bytes.clone()),
+            "--masterauth" => {
+                masterauth = Some(value_bytes.clone());
+                masterauth_line = line;
+            }
             "--requirepass-file" => {
-                requirepass = Some(auth::read_password_file(std::path::Path::new(value))?)
+                requirepass = Some(
+                    auth::read_password_file(std::path::Path::new(value()?))
+                        .map_err(|error| config_file::add_line(error, line))?,
+                )
             }
             "--masterauth-file" => {
-                masterauth = Some(auth::read_password_file(std::path::Path::new(value))?)
+                masterauth = Some(
+                    auth::read_password_file(std::path::Path::new(value()?))
+                        .map_err(|error| config_file::add_line(error, line))?,
+                );
+                masterauth_line = line;
             }
             "--port" => {
-                port = value.parse::<u16>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--port must be a valid port")
-                })?
+                port = value()?
+                    .parse::<u16>()
+                    .map_err(|_| config_file::invalid(line, "--port must be a valid port"))?;
+                port_line = line;
             }
             "--bind" => {
-                if value.parse::<std::net::IpAddr>().is_err() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--bind must be an IP address",
-                    ));
+                if value()?.parse::<std::net::IpAddr>().is_err() {
+                    return Err(config_file::invalid(line, "--bind must be an IP address"));
                 }
-                bind_address = value.to_string();
+                bind_address = value()?.to_string();
+                bind_line = line;
             }
-            "--snapshot" => snapshot_path = Some(PathBuf::from(value)),
+            "--snapshot" => {
+                snapshot_path = Some(PathBuf::from(value()?));
+                snapshot_line = line;
+            }
             "--maxclients" => {
-                maxclients = value
+                maxclients = value()?
                     .parse::<usize>()
                     .ok()
                     .filter(|n| *n > 0)
                     .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "--maxclients must be a positive integer",
-                        )
+                        config_file::invalid(line, "--maxclients must be a positive integer")
                     })?;
             }
-            "--appendonly" => aof_path = Some(PathBuf::from(value)),
-            "--dir" => rdb_dir = Some(PathBuf::from(value)),
+            "--appendonly" => {
+                aof_path = Some(PathBuf::from(value()?));
+                aof_line = line;
+            }
+            "--dir" => {
+                rdb_dir = Some(PathBuf::from(value()?));
+                rdb_dir_line = line;
+            }
             "--dbfilename" => {
-                let path = PathBuf::from(value);
+                let path = PathBuf::from(value()?);
                 if path.components().count() != 1 || path.file_name().is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
+                    return Err(config_file::invalid(
+                        line,
                         "--dbfilename must be a filename",
                     ));
                 }
                 rdb_filename = Some(path);
+                rdb_filename_line = line;
             }
             "--maxmemory" => {
-                maxmemory = eviction::parse_size(value).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid --maxmemory size")
-                })?
+                maxmemory = eviction::parse_size(value()?)
+                    .ok_or_else(|| config_file::invalid(line, "invalid --maxmemory size"))?
             }
             "--maxmemory-policy" => {
-                maxmemory_policy = eviction::Policy::parse(value).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid --maxmemory-policy")
-                })?
+                maxmemory_policy = eviction::Policy::parse(value()?)
+                    .ok_or_else(|| config_file::invalid(line, "invalid --maxmemory-policy"))?
             }
-            "--cluster-node" => cluster_nodes.push(value.to_string()),
-            "--cluster-state" => cluster_state = Some(PathBuf::from(value)),
+            "--cluster-node" => {
+                if line.is_none() && !cli_cluster_nodes_seen {
+                    cluster_nodes.clear();
+                    cli_cluster_nodes_seen = true;
+                }
+                cluster_nodes.push(value()?.to_string());
+                cluster_nodes_line = line;
+            }
+            "--cluster-state" => {
+                cluster_state = Some(PathBuf::from(value()?));
+                cluster_state_line = line;
+            }
             "--replicaof" => {
-                let upstream_port = args
+                let port_argument = startup_arguments
                     .get(index + 2)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "missing replica port")
-                    })?
+                    .ok_or_else(|| config_file::invalid(line, "missing replica port"))?
+                    .value
+                    .as_slice();
+                let upstream_port = std::str::from_utf8(port_argument)
+                    .map_err(|_| config_file::invalid(line, "invalid replica port"))?
                     .parse::<u16>()
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid replica port")
-                    })?;
-                replica_of = Some(format!("{value}:{upstream_port}"));
+                    .map_err(|_| config_file::invalid(line, "invalid replica port"))?;
+                replica_of = Some(format!("{}:{upstream_port}", value()?));
+                replicaof_line = line;
                 index += 1;
             }
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+            _ => return Err(config_file::invalid(line, USAGE)),
         }
         index += 2;
     }
@@ -2491,37 +2582,43 @@ fn main() -> io::Result<()> {
         None
     };
     if masterauth.is_some() && replica_of.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(config_file::invalid(
+            masterauth_line,
             "--masterauth requires --replicaof",
         ));
     }
     if rdb_path.is_some() && (snapshot_path.is_some() || aof_path.is_some()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(config_file::invalid(
+            rdb_dir_line
+                .or(rdb_filename_line)
+                .or(snapshot_line)
+                .or(aof_line),
             "RDB mode cannot be combined with --snapshot or --appendonly",
         ));
     }
     if aof_path.is_some() && (snapshot_path.is_some() || replica_of.is_some()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(config_file::invalid(
+            aof_line.or(snapshot_line).or(replicaof_line),
             "--appendonly cannot be combined with --snapshot or --replicaof",
         ));
     }
     if !cluster_nodes.is_empty() && replica_of.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(config_file::invalid(
+            cluster_nodes_line.or(replicaof_line),
             "static cluster nodes cannot use --replicaof",
         ));
     }
 
-    let listener = TcpListener::bind((bind_address.as_str(), port))?;
+    let listener = TcpListener::bind((bind_address.as_str(), port))
+        .map_err(|error| config_file::add_line(error, port_line.or(bind_line)))?;
     let bound = listener.local_addr()?;
-    let cluster = cluster::Cluster::configure(&cluster_nodes, bound, cluster_state)?;
+    let cluster = cluster::Cluster::configure(&cluster_nodes, bound, cluster_state)
+        .map_err(|error| config_file::add_line(error, cluster_nodes_line.or(cluster_state_line)))?;
     let entries = if let Some(path) = &snapshot_path {
-        persistence::load(path)?
+        persistence::load(path).map_err(|error| config_file::add_line(error, snapshot_line))?
     } else if let Some(path) = &rdb_path {
-        rdb::load(path)?
+        rdb::load(path)
+            .map_err(|error| config_file::add_line(error, rdb_dir_line.or(rdb_filename_line)))?
     } else {
         HashMap::new()
     };
@@ -2550,7 +2647,7 @@ fn main() -> io::Result<()> {
         cluster,
     });
     if let Some(path) = &store.aof_path {
-        aof::replay(path, &store)?;
+        aof::replay(path, &store).map_err(|error| config_file::add_line(error, aof_line))?;
     }
     if let Some(cluster) = &store.cluster {
         cluster.validate_keys(&store.entries.lock().unwrap())?;

@@ -5,7 +5,7 @@ a one-line description underneath. The source of truth is the `USAGE` string and
 the argument parser in `src/main.rs`.
 
 ```
-usage: reru [--port PORT] [--bind ADDRESS] [--snapshot FILE] [--appendonly FILE]
+usage: reru [--config FILE] [--port PORT] [--bind ADDRESS] [--snapshot FILE] [--appendonly FILE]
             [--dir DIR] [--dbfilename FILE] [--replicaof HOST PORT]
             [--requirepass PASSWORD | --requirepass-file FILE]
             [--masterauth PASSWORD | --masterauth-file FILE]
@@ -22,6 +22,7 @@ usage text above.
 
 | Flag | Default | Effect |
 | --- | --- | --- |
+| `--config FILE` | off | Read startup settings from a configuration file |
 | `--port PORT` | `6379` | TCP port to listen on |
 | `--bind ADDRESS` | `127.0.0.1` | IP address to bind |
 | `--snapshot FILE` | off | ReRu snapshot: restore at startup, save after writes |
@@ -43,6 +44,14 @@ usage text above.
 
 ## Flag details
 
+- `--config FILE` — read startup settings in Redis's `keyword argument` format.
+  Lines may contain comments and single- or double-quoted values; supported
+  keywords are the names of the startup flags without the leading `--`.
+  `replicaof` takes a host and port, and `cluster-node` may be repeated.
+  Settings also accepted as command-line flags can be overridden by those
+  flags. Unknown keywords, malformed lines, and invalid setting values abort
+  startup with the configuration line number. Error messages do not include
+  configured values. `include` and `CONFIG REWRITE` are not supported.
 - `--port PORT` — TCP port to listen on; any `u16` value.
 - `--bind ADDRESS` — interface to bind; IPv4 or IPv6 address, hostnames are
   rejected. Widen beyond `127.0.0.1` only in a trusted network.
@@ -80,6 +89,9 @@ usage text above.
   failover. See [compatibility status](COMPATIBILITY.md#two-node-cluster-milestone).
 - `--cluster-state FILE` — required for live `CLUSTER SETSLOT` changes; write
   an atomic local owner and migration-state file for this node.
+- `--help`, `-h`, `--version`, `-V` — print the version plus usage line and exit
+  without starting the server. They are only recognized as the sole argument;
+  passed with any other flag they abort startup with the usage text.
 
 For a local two-node setup, start two processes with the same map and different
 `--port` values:
@@ -88,9 +100,23 @@ For a local two-node setup, start two processes with the same map and different
 reru --port 7001 --cluster-node 1111111111111111111111111111111111111111@127.0.0.1:7001@0-8191 --cluster-node 2222222222222222222222222222222222222222@127.0.0.1:7002@8192-16383 --cluster-state node-7001.state
 reru --port 7002 --cluster-node 1111111111111111111111111111111111111111@127.0.0.1:7001@0-8191 --cluster-node 2222222222222222222222222222222222222222@127.0.0.1:7002@8192-16383 --cluster-state node-7002.state
 ```
-- `--help`, `-h`, `--version`, `-V` — print the version plus usage line and exit
-  without starting the server. They are only recognized as the sole argument;
-  passed with any other flag they abort startup with the usage text.
+
+A configuration file uses one directive per line. Values containing spaces
+can be quoted, and `#` starts a comment outside a quoted value:
+
+```conf
+# Listener and authentication settings
+port 6379
+bind 127.0.0.1
+requirepass "a password with spaces"
+maxclients 10000
+```
+
+Start with the file and override an individual setting from the command line:
+
+```sh
+reru --config reru.conf --port 6380
+```
 
 ## Notes
 
