@@ -97,7 +97,12 @@ impl Monitor {
             return None;
         }
         Some(match command.get(1).map(Vec::as_slice) {
-            Some(subcommand) if subcommand.eq_ignore_ascii_case(b"LATEST") => command.len() == 2,
+            Some(subcommand)
+                if subcommand.eq_ignore_ascii_case(b"HELP")
+                    || subcommand.eq_ignore_ascii_case(b"LATEST") =>
+            {
+                command.len() == 2
+            }
             Some(subcommand) if subcommand.eq_ignore_ascii_case(b"HISTORY") => command.len() == 3,
             Some(subcommand) if subcommand.eq_ignore_ascii_case(b"RESET") => command.len() >= 2,
             Some(_) => command.len() >= 2,
@@ -110,7 +115,7 @@ impl Monitor {
             let name = command
                 .get(1)
                 .filter(|name| {
-                    [b"LATEST".as_slice(), b"HISTORY", b"RESET"]
+                    [b"LATEST".as_slice(), b"HISTORY", b"RESET", b"HELP"]
                         .iter()
                         .any(|known| name.eq_ignore_ascii_case(known))
                 })
@@ -124,6 +129,15 @@ impl Monitor {
             return crate::protocol::error(&format!(
                 "wrong number of arguments for '{name}' command"
             ));
+        }
+        if command[1].eq_ignore_ascii_case(b"HELP") {
+            return crate::protocol::help(&[
+                "LATENCY HELP",
+                "LATENCY HISTOGRAM [command ...]",
+                "LATENCY LATEST",
+                "LATENCY HISTORY <event>",
+                "LATENCY RESET [event ...]",
+            ]);
         }
         if command[1].eq_ignore_ascii_case(b"LATEST") {
             return self.latest();

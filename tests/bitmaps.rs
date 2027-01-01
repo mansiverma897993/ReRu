@@ -259,3 +259,16 @@ fn bit_ranges_clamp_negative_ends_and_distinguish_missing_keys() {
         Reply::Error(b"ERR value is not an integer or out of range".to_vec())
     );
 }
+
+#[test]
+fn bitop_not_checks_source_count_before_type_and_preserves_destination() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"SET", b"d", b"original"]), ok());
+    assert_eq!(c.call(&[b"LPUSH", b"a", b"v"]), integer(1));
+    assert_eq!(
+        c.call(&[b"BITOP", b"NOT", b"d", b"a", b"b"]),
+        Reply::Error(b"ERR BITOP NOT must be called with a single source key.".to_vec())
+    );
+    assert_eq!(c.call(&[b"GET", b"d"]), bulk(b"original"));
+}

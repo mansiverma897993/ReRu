@@ -540,7 +540,10 @@ fn demotion_drops_downstream_replicas_until_promotion() {
     wait_until(|| replica_rows(&mut client).is_empty());
 
     // No chaining: the server refuses to serve a sync while it follows.
-    assert_eq!(client.call(&[b"REPLSYNC"]), error("ERR unknown command"));
+    assert_eq!(
+        client.call(&[b"REPLSYNC"]),
+        error("ERR unknown command 'REPLSYNC'")
+    );
     assert_eq!(leaf.call(&[b"GET", b"from"]), bulk("middle"));
 
     // The downstream replica retries, and syncs afresh after promotion.

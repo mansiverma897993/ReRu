@@ -22,6 +22,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   synchronous flush modes are unchanged.
 - `GEOHASH key` and `GEOPOS key` now return an empty array when no
   members are supplied, while retaining wrong-type and missing-argument errors.
+- Unknown command errors now include the command name and a bounded preview of
+  leading arguments (matching Redis 8.10.2, with 128-byte limits and CR/LF
+  sanitized to spaces), both directly and at queue time inside `MULTI`.
 - Blocked list and sorted-set commands serve eligible clients in per-key FIFO
   order. Blocking stream reads use the same ordering, with independent wait
   queues for each consumer group. `INFO clients` reports `blocked_clients`.
@@ -35,6 +38,7 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `SLOWLOG HELP` and `LATENCY HELP` for supported diagnostic subcommands.
 - Added `CLUSTER COUNTKEYSINSLOT` and `CLUSTER GETKEYSINSLOT`, so an operator can
   list a slot's keys in batches during manual resharding. Expired keys are not
   reported, and an importing node includes keys written to it with `ASKING`.
@@ -48,6 +52,10 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   `0`, disabled), closing idle clients and freeing their client-limit slots.
   Active commands, blocked clients, Pub/Sub subscribers, and replica links are
   exempt, and runtime changes apply to existing connections.
+- Added `CLUSTER INFO` and `CLUSTER NODES` in two-node cluster mode, reporting
+  slot ownership, `myself,master`/`master` flags, and local migrating/importing
+  slots. Gossip message counters, bus port, ping/pong timestamps, failure
+  counts, and failover epochs are documented as fixed or omitted.
 - Added nonblocking `LMOVEM` for atomic batch moves between lists, with
   `COUNT`, `EXACTLY`, `OBO` and `BULK`. `BLMOVEM` is not implemented.
 - Added `SORT` and `SORT_RO` for lists, sets and sorted sets with `ASC`, `DESC`,
@@ -128,8 +136,13 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- `XGROUP DESTROY` returns Redis's missing-key error when the stream key does
+  not exist, while still returning `0` when the stream exists but the group is
+  absent.
 - AOF replay now accepts rewritten commands that exceed the client byte
   limit after `RENAME` or `COPY` gives a large item a longer key.
+- Match Redis errors for conflicting `ZADD` options, multiple pairs with
+  `ZADD INCR`, negative `SETRANGE` offsets and extra `BITOP NOT` sources.
 - The Docker image builds again. It had failed since the benchmark suite was
   added.
 - `COMMAND INFO` reports no key positions for `SLOWLOG` and its subcommands.
@@ -155,7 +168,19 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   truncated by the 500 ms socket write timeout.
 - The AOF writer splits large keys below the replay bulk limit, and snapshots
   with more than 1,000,000 keys decode again.
-- AOF write failures return `-MISCONF` and keep the client connection open.
+- AOF writes are gated before mutation while persistence is failed and return
+  `-MISCONF` without closing the connection. `INFO persistence` reports
+  `aof_last_write_status`, `aof_write_state`, `aof_last_synced_size`,
+  `aof_write_failures`, and `aof_last_write_error`. Recovery replays only
+  complete transactions, retains the last acknowledged prefix and absolute
+  TTLs, and persists lazy expiry changes after repair. Append-failed mutations
+  remain visible in memory and may become durable after recovery. Each AOF
+  transaction is written in one write followed by one sync. On sync failure
+  ReRu writes and syncs a same-length `VOID` marker before rollback; if voiding
+  and rollback both fail, restart may replay the batch. A power loss before
+  sync completes could persist `EXEC` without the full body. AOF rewrites
+  preserve pending changes made after their snapshot and skip empty replica
+  deltas.
 - `ZADD ... GT|LT INCR` compares the resulting score instead of the increment.
 - Negative hash-field expiry values are rejected instead of deleting fields.
 - Out-of-range score and weight literals are rejected instead of storing

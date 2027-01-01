@@ -105,6 +105,7 @@ struct SharedStore {
     command_gate: Mutex<()>,
     snapshot_path: Option<PathBuf>,
     aof_path: Option<PathBuf>,
+    aof_state: aof::State,
     aof_rewrite: aof::Rewrite,
     auth: auth::Settings,
     rdb: rdb::Persistence,
@@ -430,6 +431,9 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
 
 /// `execute_checked` for a caller that has its own way to run the command.
 fn run_checked(command: &[Vec<u8>], store: &Store, execute: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+    if let Some(response) = aof_write_gate(command, store) {
+        return response;
+    }
     let settings = store.eviction.settings();
     if !is_mutating(command)
         || settings.maxmemory == 0
@@ -497,12 +501,61 @@ fn run_checked(command: &[Vec<u8>], store: &Store, execute: impl FnOnce() -> Vec
     response
 }
 
-fn misconf(error: &io::Error) -> Vec<u8> {
-    format!("-MISCONF Errors persisting the dataset: {error}\r\n").into_bytes()
+pub(crate) fn misconf(error: &io::Error) -> Vec<u8> {
+    let message: String = error
+        .to_string()
+        .chars()
+        .map(|character| match character {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect();
+    format!("-MISCONF Errors persisting the dataset: {message}\r\n").into_bytes()
+}
+
+fn aof_write_gate(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
+    let path = store.aof_path.as_ref()?;
+    if !is_mutating(command) && !hyperloglog::may_update_cache(command) {
+        return None;
+    }
+    aof::admit(path, &store.aof_state)
+        .err()
+        .as_ref()
+        .map(misconf)
+}
+
+pub(crate) fn take_changed_keys(store: &Store) -> Vec<Vec<u8>> {
+    let expired_keys = store.entries.lock().unwrap().take_expired_keys();
+    let mut pending = store.pending_keys.lock().unwrap();
+    pending.extend(expired_keys);
+    pending.drain().collect()
+}
+
+pub(crate) fn publish_replica_delta(store: &Store, changed_keys: &[Vec<u8>]) -> io::Result<()> {
+    if changed_keys.is_empty() {
+        return Ok(());
+    }
+    let mut replicas = store.replicas.lock().unwrap();
+    if replicas.is_empty() {
+        return Ok(());
+    }
+    let bytes = persistence::encode_changes(&store.entries.lock().unwrap(), changed_keys)
+        .and_then(|bytes| replication::encode(&bytes, Some(changed_keys)));
+    match bytes {
+        Ok(bytes) => {
+            let update: Arc<[u8]> = bytes.into();
+            replicas.retain(|sender| sender.try_send(Arc::clone(&update)).is_ok());
+            Ok(())
+        }
+        Err(error) => {
+            replicas.clear();
+            Err(error)
+        }
+    }
 }
 
 fn save_and_publish(store: &Store) -> io::Result<()> {
-    let changed_keys: Vec<_> = store.pending_keys.lock().unwrap().drain().collect();
+    let changed_keys = take_changed_keys(store);
     if changed_keys.is_empty() {
         return Ok(());
     }
@@ -519,28 +572,18 @@ fn save_and_publish(store: &Store) -> io::Result<()> {
     }
     let result = (|| {
         if let Some(path) = &store.aof_path {
-            aof::append(path, &changed_keys, &store.entries.lock().unwrap())?;
+            aof::append(
+                path,
+                &changed_keys,
+                &store.entries.lock().unwrap(),
+                &store.aof_state,
+            )?;
         }
         if let Some(path) = &store.snapshot_path {
             let bytes = persistence::encode(&store.entries.lock().unwrap())?;
             persistence::save(path, &bytes)?;
         }
-        let mut replicas = store.replicas.lock().unwrap();
-        if !replicas.is_empty() {
-            let bytes = persistence::encode_changes(&store.entries.lock().unwrap(), &changed_keys)
-                .and_then(|bytes| replication::encode(&bytes, Some(&changed_keys)));
-            match bytes {
-                Ok(bytes) => {
-                    let update: Arc<[u8]> = bytes.into();
-                    replicas.retain(|sender| sender.try_send(Arc::clone(&update)).is_ok());
-                }
-                Err(error) => {
-                    replicas.clear();
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+        publish_replica_delta(store, &changed_keys)
     })();
     if result.is_err() {
         store.pending_keys.lock().unwrap().extend(changed_keys);
@@ -594,11 +637,15 @@ fn remove_expired(store: &mut Dataset, key: &[u8]) {
     let Some(entry) = store.get(key) else { return };
     if entry.expires_at.is_some_and(|expiry| now >= expiry.at) {
         store.remove(key);
+        store.mark_expired(key);
     } else if matches!(&entry.value, Value::Hash(hash) if hash.next_deadline().is_some_and(|at| at <= now))
     {
         if let Value::Hash(hash) = &mut store.get_mut(key).unwrap().value {
-            if hash.prune(now) > 0 && hash.is_empty() {
-                store.remove(key);
+            if hash.prune(now) > 0 {
+                if hash.is_empty() {
+                    store.remove(key);
+                }
+                store.mark_expired(key);
             }
         }
     }
@@ -992,8 +1039,13 @@ fn zpop_command(
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
-        if gate.is_some() && waiter.read_only() {
-            return READONLY_ERROR.to_vec();
+        if gate.is_some() {
+            if let Some(response) = aof_write_gate(command, store) {
+                return response;
+            }
+            if waiter.read_only() {
+                return READONLY_ERROR.to_vec();
+            }
         }
         if waiter.cancelled(options.deadline) {
             return blocking_timeout_reply(probe);
@@ -1058,8 +1110,13 @@ fn blocking_move(
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
-        if gate.is_some() && waiter.read_only() {
-            return READONLY_ERROR.to_vec();
+        if gate.is_some() {
+            if let Some(response) = aof_write_gate(command, store) {
+                return response;
+            }
+            if waiter.read_only() {
+                return READONLY_ERROR.to_vec();
+            }
         }
         if waiter.cancelled(deadline) {
             return blocking_timeout_reply(probe);
@@ -1585,6 +1642,9 @@ fn execute_command(
                         if client_killed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
+                        if let Some(response) = aof_write_gate(command, store) {
+                            break response;
+                        }
                         if gate.is_some() && waiter.read_only() {
                             break READONLY_ERROR.to_vec();
                         }
@@ -1636,8 +1696,13 @@ fn execute_command(
                     if client_killed(probe) {
                         break b"*-1\r\n".to_vec();
                     }
-                    if gate.is_some() && waiter.read_only() {
-                        break READONLY_ERROR.to_vec();
+                    if gate.is_some() {
+                        if let Some(response) = aof_write_gate(command, store) {
+                            break response;
+                        }
+                        if waiter.read_only() {
+                            break READONLY_ERROR.to_vec();
+                        }
                     }
                     if waiter.cancelled(options.deadline) {
                         break blocking_timeout_reply(probe);
@@ -1853,6 +1918,9 @@ fn execute_command(
                             if client_killed(probe) {
                                 break b"*-1\r\n".to_vec();
                             }
+                            if let Some(response) = aof_write_gate(command, store) {
+                                break response;
+                            }
                             if waiter.cancelled(deadline) {
                                 break blocking_timeout_reply(probe);
                             }
@@ -1905,7 +1973,7 @@ fn execute_command(
             }
         }
     } else {
-        protocol::error("unknown command")
+        protocol::unknown_command(command)
     }
 }
 
@@ -1944,7 +2012,7 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
     } else if let Some(valid) = command_table::queued_arity(command) {
         valid
     } else {
-        return Err(protocol::error("unknown command"));
+        return Err(protocol::unknown_command(command));
     };
     if valid {
         Ok(())
@@ -1952,8 +2020,12 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
         let help = connection::client_subcommand_name(command)
             .or_else(|| stream_groups::help_name(command))
             .or_else(|| {
-                command_table::stats_name(command)
-                    .filter(|n| matches!(*n, "pubsub|help" | "config|help"))
+                command_table::stats_name(command).filter(|n| {
+                    matches!(
+                        *n,
+                        "pubsub|help" | "config|help" | "latency|help" | "slowlog|help"
+                    )
+                })
             });
         let lower = help.map_or_else(
             || String::from_utf8_lossy(name).to_ascii_lowercase(),
@@ -2129,10 +2201,8 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                                 .as_bytes(),
                         )?;
                     }
-                } else {
-                    if reply_enabled {
-                        subscription.write(&protocol::error(&reason))?;
-                    }
+                } else if reply_enabled {
+                    subscription.write(&protocol::error(&reason))?;
                 }
             }
             continue;
@@ -2263,85 +2333,99 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     } else if changed {
                         b"*-1\r\n".to_vec()
                     } else {
-                        let mut response = if reply_enabled {
-                            format!("*{}\r\n", queued.len()).into_bytes()
-                        } else {
-                            Vec::new()
-                        };
-                        transaction_reply = true;
-                        let writes = queued.iter().any(|command| {
-                            is_mutating(command) || hyperloglog::may_update_cache(command)
+                        let gated_command = queued.iter().find(|queued_command| {
+                            is_mutating(queued_command)
+                                || hyperloglog::may_update_cache(queued_command)
                         });
-                        let subscribes = queued
-                            .iter()
-                            .any(|command| pubsub::is_subscription_command(command));
-                        let holds = subscribes || subscription.active();
-                        if holds {
-                            subscription.hold();
-                        }
-                        for queued_command in queued {
-                            let queued_started = Instant::now();
-                            let result = if queued_command[0].eq_ignore_ascii_case(b"AUTH") {
-                                store.auth.authenticate(&queued_command, &mut authenticated)
-                            } else if pubsub::is_subscription_command(&queued_command) {
-                                let reply = subscription.change_frame(&queued_command)?;
-                                client.set_subscribed(subscription.active());
-                                reply
-                            } else if queued_command[0].eq_ignore_ascii_case(b"PING")
-                                && subscription.active()
-                            {
-                                if queued_command.len() > 2 {
-                                    protocol::error("wrong number of arguments for 'ping' command")
-                                } else {
-                                    let payload =
-                                        queued_command.get(1).map_or(b"".as_slice(), Vec::as_slice);
-                                    let mut reply = b"*2\r\n".to_vec();
-                                    reply.extend(protocol::bulk(b"pong"));
-                                    reply.extend(protocol::bulk(payload));
-                                    reply
-                                }
-                            } else if let Some(response) = session.execute(
-                                &queued_command,
-                                &store,
-                                &client,
-                                &mut authenticated,
-                            ) {
-                                response
-                            } else if write_denied(&queued_command, &store) {
-                                // A queued REPLICAOF demoted the server.
-                                READONLY_ERROR.to_vec()
+                        if let Some(response) = gated_command
+                            .and_then(|queued_command| aof_write_gate(queued_command, &store))
+                        {
+                            transaction_reply = true;
+                            response
+                        } else {
+                            let mut response = if reply_enabled {
+                                format!("*{}\r\n", queued.len()).into_bytes()
                             } else {
-                                execute_checked(&queued_command, &store, false)
+                                Vec::new()
                             };
-                            store.command_stats.record(
-                                &queued_command,
-                                &result,
-                                Some(queued_started.elapsed()),
-                            );
-                            if session.reply_for(
-                                connection::Session::is_reply_action(&queued_command),
-                                !session.replies_off(),
-                            ) {
-                                response.extend(result);
+                            transaction_reply = true;
+                            let writes = queued.iter().any(|command| {
+                                is_mutating(command) || hyperloglog::may_update_cache(command)
+                            });
+                            let subscribes = queued
+                                .iter()
+                                .any(|command| pubsub::is_subscription_command(command));
+                            let holds = subscribes || subscription.active();
+                            if holds {
+                                subscription.hold();
                             }
-                        }
-                        elapsed = Some(started.elapsed());
-                        if writes {
-                            if let Err(error) = save_and_publish(&store) {
-                                response = misconf(&error);
+                            for queued_command in queued {
+                                let queued_started = Instant::now();
+                                let result = if queued_command[0].eq_ignore_ascii_case(b"AUTH") {
+                                    store.auth.authenticate(&queued_command, &mut authenticated)
+                                } else if pubsub::is_subscription_command(&queued_command) {
+                                    let reply = subscription.change_frame(&queued_command)?;
+                                    client.set_subscribed(subscription.active());
+                                    reply
+                                } else if queued_command[0].eq_ignore_ascii_case(b"PING")
+                                    && subscription.active()
+                                {
+                                    if queued_command.len() > 2 {
+                                        protocol::error(
+                                            "wrong number of arguments for 'ping' command",
+                                        )
+                                    } else {
+                                        let payload = queued_command
+                                            .get(1)
+                                            .map_or(b"".as_slice(), Vec::as_slice);
+                                        let mut reply = b"*2\r\n".to_vec();
+                                        reply.extend(protocol::bulk(b"pong"));
+                                        reply.extend(protocol::bulk(payload));
+                                        reply
+                                    }
+                                } else if let Some(response) = session.execute(
+                                    &queued_command,
+                                    &store,
+                                    &client,
+                                    &mut authenticated,
+                                ) {
+                                    response
+                                } else if write_denied(&queued_command, &store) {
+                                    // A queued REPLICAOF demoted the server.
+                                    READONLY_ERROR.to_vec()
+                                } else {
+                                    execute_checked(&queued_command, &store, false)
+                                };
+                                store.command_stats.record(
+                                    &queued_command,
+                                    &result,
+                                    Some(queued_started.elapsed()),
+                                );
+                                if session.reply_for(
+                                    connection::Session::is_reply_action(&queued_command),
+                                    !session.replies_off(),
+                                ) {
+                                    response.extend(result);
+                                }
                             }
-                        }
-                        if subscribes {
-                            // Write the reply while the gate is held so a
-                            // delivery cannot overtake it; the budget drops a
-                            // stalled client instead of freezing the server.
-                            if !response.is_empty() {
-                                subscription.write_transaction(&response)?;
+                            elapsed = Some(started.elapsed());
+                            if writes {
+                                if let Err(error) = save_and_publish(&store) {
+                                    response = misconf(&error);
+                                }
                             }
-                            replied_early = true;
+                            if subscribes {
+                                // Write the reply while the gate is held so a
+                                // delivery cannot overtake it; the budget drops a
+                                // stalled client instead of freezing the server.
+                                if !response.is_empty() {
+                                    subscription.write_transaction(&response)?;
+                                }
+                                replied_early = true;
+                            }
+                            release_subscriptions = holds;
+                            response
                         }
-                        release_subscriptions = holds;
-                        response
                     }
                 }
             } else {
@@ -2383,9 +2467,19 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             || command[0].eq_ignore_ascii_case(b"XREAD")
         {
             let probe = client.disconnect_probe()?;
-            let mut response = execute_command(&command, &store, true, Some(&probe));
+            let admission_error =
+                if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
+                    let _gate = store.command_gate.lock().unwrap();
+                    aof_write_gate(&command, &store)
+                } else {
+                    None
+                };
+            let mut response = admission_error
+                .unwrap_or_else(|| execute_command(&command, &store, true, Some(&probe)));
             record_write(&store, &command, &response);
-            if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
+            if (is_mutating(&command) || hyperloglog::may_update_cache(&command))
+                && !response.starts_with(b"-MISCONF ")
+            {
                 let _gate = store.command_gate.lock().unwrap();
                 if let Err(error) = save_and_publish(&store) {
                     response = misconf(&error);
@@ -2419,7 +2513,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     }
                 });
             elapsed = Some(ahead + started.elapsed());
-            if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
+            if (is_mutating(&command) || hyperloglog::may_update_cache(&command))
+                && !response.starts_with(b"-MISCONF ")
+            {
                 if let Err(error) = save_and_publish(&store) {
                     response = misconf(&error);
                 }
@@ -2474,6 +2570,7 @@ fn main() -> io::Result<()> {
         println!("ReRu {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
         println!("ReRu {}\n{USAGE}\nExperimental Redis-compatible server. See docs/COMPATIBILITY.md for supported behavior.", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -2622,10 +2719,14 @@ fn main() -> io::Result<()> {
     } else {
         HashMap::new()
     };
+    let mut dataset: Dataset = entries.into();
+    if replica_of.is_some() {
+        dataset.disable_expired_key_tracking();
+    }
     let store: Store = Arc::new(SharedStore {
         started_at,
         bound_address: bound,
-        entries: Mutex::new(entries.into()),
+        entries: Mutex::new(dataset),
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),
         command_gate: Mutex::new(()),
@@ -2644,6 +2745,7 @@ fn main() -> io::Result<()> {
         slowlog: slowlog::SlowLog::default(),
         command_stats: command_stats::CommandStats::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
+        aof_state: aof::State::default(),
         client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),
         auth: auth::Settings::new(requirepass),
@@ -2732,6 +2834,7 @@ fn test_store(maxmemory: usize, lazy_free: lazy_free::LazyFree) -> Store {
         slowlog: slowlog::SlowLog::default(),
         command_stats: command_stats::CommandStats::default(),
         clients: Arc::new(clients::Limits::new(8)),
+        aof_state: aof::State::default(),
         client_registry: clients::Registry::default(),
         aof_rewrite: aof::Rewrite::default(),
         auth: auth::Settings::new(None),
@@ -2741,12 +2844,153 @@ fn test_store(maxmemory: usize, lazy_free: lazy_free::LazyFree) -> Store {
 }
 
 #[cfg(test)]
+mod aof_rewrite_regression_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn make_store(path: &Path) -> Store {
+        Arc::new(SharedStore {
+            started_at: Instant::now(),
+            entries: Mutex::new(Dataset::default()),
+            changed: Condvar::new(),
+            waiters: waiters::Queues::default(),
+            command_gate: Mutex::new(()),
+            snapshot_path: None,
+            aof_path: Some(path.to_path_buf()),
+            aof_state: aof::State::default(),
+            aof_rewrite: aof::Rewrite::default(),
+            auth: auth::Settings::new(None),
+            rdb: rdb::Persistence::new(None),
+            replicas: Mutex::new(Vec::new()),
+            role: replication::Role::new(None),
+            watched_keys: Mutex::new(HashMap::new()),
+            pending_keys: Mutex::new(HashSet::new()),
+            staged_keys: Mutex::new(None),
+            eviction: eviction::Eviction::new(0, eviction::Policy::NoEviction),
+            expiry: expiry::Expiry::default(),
+            latency: latency::Monitor::default(),
+            lazy_free: lazy_free::LazyFree::start(),
+            slowlog: slowlog::SlowLog::default(),
+            command_stats: command_stats::CommandStats::default(),
+            clients: Arc::new(clients::Limits::new(usize::MAX)),
+            client_registry: clients::Registry::default(),
+            pubsub: pubsub::Hub::default(),
+            cluster: None,
+            bound_address: "127.0.0.1:0".parse().unwrap(),
+        })
+    }
+
+    #[test]
+    fn blocking_pop_change_survives_rewrite_before_save_and_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "reru-pending-rewrite-{}-{}.aof",
+            std::process::id(),
+            unix_millis()
+        ));
+        let store = make_store(&path);
+        aof::replay(&path, &store).unwrap();
+        {
+            let _gate = store.command_gate.lock().unwrap();
+            assert_eq!(
+                execute_checked(
+                    &[b"RPUSH".to_vec(), b"k".to_vec(), b"x".to_vec()],
+                    &store,
+                    false
+                ),
+                b":1\r\n"
+            );
+            save_and_publish(&store).unwrap();
+        }
+
+        let gate = store.command_gate.lock().unwrap();
+        assert_eq!(
+            aof::bgrewrite(&[b"BGREWRITEAOF".to_vec()], &store),
+            b"+Background append only file rewriting started\r\n"
+        );
+        assert_eq!(
+            execute_checked(
+                &[b"BLPOP".to_vec(), b"k".to_vec(), b"0".to_vec()],
+                &store,
+                false
+            ),
+            b"*2\r\n$1\r\nk\r\n$1\r\nx\r\n"
+        );
+        drop(gate);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while aof::info(&store).contains("aof_rewrite_in_progress:1\r\n") {
+            assert!(Instant::now() < deadline, "AOF rewrite did not finish");
+            std::thread::yield_now();
+        }
+
+        let restarted = make_store(&path);
+        aof::replay(&path, &restarted).unwrap();
+        assert_eq!(
+            execute_checked(&[b"LLEN".to_vec(), b"k".to_vec()], &restarted, false),
+            b":0\r\n"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn empty_rewrite_delta_does_not_send_a_replica_frame() {
+        let path = std::env::temp_dir().join(format!(
+            "reru-empty-replica-delta-{}-{}.aof",
+            std::process::id(),
+            unix_millis()
+        ));
+        let store = make_store(&path);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        store.replicas.lock().unwrap().push(sender);
+
+        publish_replica_delta(&store, &[]).unwrap();
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod role_tests {
     use super::*;
-    use replication::{Update, Upstream};
+    use replication::{Role, Update, Upstream};
 
     fn store() -> Store {
         test_store(0, lazy_free::LazyFree::start())
+    }
+
+    fn store_with_aof_path(aof_path: PathBuf) -> Store {
+        Arc::new(SharedStore {
+            started_at: Instant::now(),
+            entries: Mutex::default(),
+            changed: Condvar::new(),
+            waiters: waiters::Queues::default(),
+            command_gate: Mutex::new(()),
+            snapshot_path: None,
+            aof_path: Some(aof_path),
+            aof_state: aof::State::default(),
+            aof_rewrite: aof::Rewrite::default(),
+            auth: auth::Settings::new(None),
+            rdb: rdb::Persistence::new(None),
+            replicas: Mutex::default(),
+            role: Role::new(None),
+            watched_keys: Mutex::default(),
+            pending_keys: Mutex::default(),
+            staged_keys: Mutex::default(),
+            eviction: eviction::Eviction::new(0, eviction::Policy::NoEviction),
+            expiry: expiry::Expiry::default(),
+            latency: latency::Monitor::default(),
+            lazy_free: lazy_free::LazyFree::start(),
+            slowlog: slowlog::SlowLog::default(),
+            command_stats: command_stats::CommandStats::default(),
+            clients: Arc::new(clients::Limits::new(1)),
+            client_registry: clients::Registry::default(),
+            pubsub: pubsub::Hub::default(),
+            cluster: None,
+            bound_address: "127.0.0.1:0".parse().unwrap(),
+        })
     }
 
     fn follow(store: &Store, port: u16) {
@@ -2809,5 +3053,181 @@ mod role_tests {
         let mut synced = false;
         assert!(replication::apply(&store, 3, full(), &mut synced).unwrap());
         assert_eq!(value(&store), b"stale");
+    }
+
+    #[test]
+    fn expiry_tracking_follows_runtime_role_changes_with_aof_enabled() {
+        let store = store_with_aof_path(PathBuf::from("role-expiry-test.aof"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let entry = Entry {
+            value: Value::String(b"expires".to_vec()),
+            expires_at: Some(Deadline {
+                at: deadline,
+                unix_ms: unix_millis() + 60_000,
+            }),
+        };
+        store
+            .entries
+            .lock()
+            .unwrap()
+            .replace(HashMap::from([(b"key".to_vec(), entry)]));
+        store.expiry.rebuild(&store.entries.lock().unwrap());
+        assert_eq!(store.expiry.indexed_keys(), 1);
+
+        follow(&store, 1);
+        assert!(store.read_only());
+        assert_eq!(store.expiry.indexed_keys(), 0);
+
+        {
+            let _gate = store.command_gate.lock().unwrap();
+            replication::set_upstream(&store, None).unwrap();
+        }
+        assert!(!store.read_only());
+        assert_eq!(store.expiry.indexed_keys(), 1);
+    }
+
+    #[test]
+    fn promotion_preserves_failed_aof_until_rewrite_and_resumes_expiry() {
+        let path = std::env::temp_dir().join(format!(
+            "reru-role-aof-failure-{}-{}.aof",
+            std::process::id(),
+            unix_millis()
+        ));
+        let store = store_with_aof_path(path.clone());
+        aof::replay(&path, &store).unwrap();
+        {
+            let _gate = store.command_gate.lock().unwrap();
+            assert_eq!(
+                execute_checked(
+                    &[
+                        b"SET".to_vec(),
+                        b"expires".to_vec(),
+                        b"soon".to_vec(),
+                        b"PX".to_vec(),
+                        b"60000".to_vec(),
+                    ],
+                    &store,
+                    false
+                ),
+                b"+OK\r\n"
+            );
+            save_and_publish(&store).unwrap();
+        }
+        expiry::start(&store).unwrap();
+
+        // AOF-enabled replicas cannot currently be created through commands;
+        // set the role internally to cover promotion with a failed AOF.
+        std::fs::write(&path, []).unwrap();
+        assert!(aof::admit(&path, &store.aof_state).is_err());
+        assert!(store.aof_state.is_failed());
+        {
+            let _gate = store.command_gate.lock().unwrap();
+            replication::set_upstream(
+                &store,
+                Some(Upstream {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                }),
+            )
+            .unwrap();
+        }
+        assert!(store.read_only());
+        assert_eq!(store.expiry.indexed_keys(), 0);
+
+        let reply = {
+            let _gate = store.command_gate.lock().unwrap();
+            replication::replicaof(
+                &[b"REPLICAOF".to_vec(), b"NO".to_vec(), b"ONE".to_vec()],
+                &store,
+            )
+        };
+        assert_eq!(reply, b"+OK\r\n");
+        assert!(!store.read_only());
+        assert!(store.aof_state.is_failed());
+        assert_eq!(store.expiry.indexed_keys(), 1);
+
+        {
+            let _gate = store.command_gate.lock().unwrap();
+            assert_eq!(
+                execute_checked(
+                    &[b"SET".to_vec(), b"blocked".to_vec(), b"value".to_vec()],
+                    &store,
+                    false
+                ),
+                b"-MISCONF Errors persisting the dataset: AOF requires rewrite\r\n"
+            );
+            assert_eq!(
+                execute_checked(
+                    &[
+                        b"SET".to_vec(),
+                        b"blocked-again".to_vec(),
+                        b"value".to_vec()
+                    ],
+                    &store,
+                    false
+                ),
+                b"-MISCONF Errors persisting the dataset: AOF requires rewrite\r\n"
+            );
+            assert!(!store
+                .entries
+                .lock()
+                .unwrap()
+                .contains_key(b"blocked".as_slice()));
+            assert!(!store
+                .entries
+                .lock()
+                .unwrap()
+                .contains_key(b"blocked-again".as_slice()));
+            assert_eq!(
+                aof::bgrewrite(&[b"BGREWRITEAOF".to_vec()], &store),
+                b"+Background append only file rewriting started\r\n"
+            );
+        }
+
+        let rewrite_deadline = Instant::now() + Duration::from_secs(5);
+        while aof::info(&store).contains("aof_rewrite_in_progress:1\r\n") {
+            assert!(
+                Instant::now() < rewrite_deadline,
+                "AOF rewrite did not finish"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!store.aof_state.is_failed());
+        {
+            let _gate = store.command_gate.lock().unwrap();
+            assert_eq!(
+                execute_checked(
+                    &[b"SET".to_vec(), b"recovered".to_vec(), b"yes".to_vec()],
+                    &store,
+                    false
+                ),
+                b"+OK\r\n"
+            );
+            save_and_publish(&store).unwrap();
+            assert_eq!(
+                execute_checked(
+                    &[b"PEXPIRE".to_vec(), b"expires".to_vec(), b"100".to_vec(),],
+                    &store,
+                    false
+                ),
+                b":1\r\n"
+            );
+            save_and_publish(&store).unwrap();
+        }
+
+        let expiry_deadline = Instant::now() + Duration::from_secs(5);
+        while store.expiry.active_expired_keys() == 0 {
+            assert!(
+                Instant::now() < expiry_deadline,
+                "active expiry did not resume after AOF recovery"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!store
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(b"expires".as_slice()));
+        std::fs::remove_file(path).unwrap();
     }
 }

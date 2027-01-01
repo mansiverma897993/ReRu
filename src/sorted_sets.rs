@@ -367,16 +367,26 @@ fn add_arguments(command: &[Vec<u8>], increment_only: bool) -> AddArguments {
             start += 1;
         }
     }
-    if (options.nx && (options.xx || options.gt || options.lt)) || (options.gt && options.lt) {
+    let remaining = command.len() - start;
+    if remaining == 0 || !remaining.is_multiple_of(2) {
         return Err(protocol::error("syntax error"));
     }
-    if start + 2 > command.len()
-        || !(command.len() - start).is_multiple_of(2)
-        || (options.incr && command.len() - start != 2)
-    {
-        return Err(protocol::error("syntax error"));
+    if options.nx && options.xx {
+        return Err(protocol::error(
+            "XX and NX options at the same time are not compatible",
+        ));
     }
-    let mut pairs = Vec::with_capacity((command.len() - start) / 2);
+    if (options.nx && (options.gt || options.lt)) || (options.gt && options.lt) {
+        return Err(protocol::error(
+            "GT, LT, and/or NX options at the same time are not compatible",
+        ));
+    }
+    if options.incr && remaining != 2 {
+        return Err(protocol::error(
+            "INCR option supports a single increment-element pair",
+        ));
+    }
+    let mut pairs = Vec::with_capacity(remaining / 2);
     for pair in command[start..].as_chunks::<2>().0 {
         pairs.push((parse_score(&pair[0])?, pair[1].clone()));
     }

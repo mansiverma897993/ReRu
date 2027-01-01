@@ -398,11 +398,13 @@ fn find_bit(bytes: &[u8], target: u8, from: usize, to: usize) -> i64 {
 fn bitop(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let op = &command[1];
     let not = op.eq_ignore_ascii_case(b"NOT");
+    if not && command.len() != 4 {
+        return protocol::error("BITOP NOT must be called with a single source key.");
+    }
     if !(not
         || op.eq_ignore_ascii_case(b"AND")
         || op.eq_ignore_ascii_case(b"OR")
         || op.eq_ignore_ascii_case(b"XOR"))
-        || (not && command.len() != 4)
     {
         return protocol::error("syntax error");
     }

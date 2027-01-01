@@ -134,7 +134,8 @@ impl SlowLog {
                 matches!(command.len(), 2 | 3)
             }
             Some(subcommand)
-                if subcommand.eq_ignore_ascii_case(b"LEN")
+                if subcommand.eq_ignore_ascii_case(b"HELP")
+                    || subcommand.eq_ignore_ascii_case(b"LEN")
                     || subcommand.eq_ignore_ascii_case(b"RESET") =>
             {
                 command.len() == 2
@@ -148,6 +149,17 @@ impl SlowLog {
         let Some(subcommand) = command.get(1) else {
             return crate::protocol::error("wrong number of arguments for 'slowlog' command");
         };
+        if subcommand.eq_ignore_ascii_case(b"HELP") {
+            if command.len() != 2 {
+                return arity_error("slowlog|help");
+            }
+            return crate::protocol::help(&[
+                "SLOWLOG HELP",
+                "SLOWLOG GET [count]",
+                "SLOWLOG LEN",
+                "SLOWLOG RESET",
+            ]);
+        }
         if subcommand.eq_ignore_ascii_case(b"GET") {
             if command.len() > 3 {
                 return arity_error("slowlog|get");

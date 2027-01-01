@@ -8,9 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Dataset {
     entries: HashMap<Vec<u8>, Entry>,
+    expired_keys: HashSet<Vec<u8>>,
+    track_expired_keys: bool,
     // A rollback snapshot shares the index until key membership changes.
     scan: Arc<ScanIndex>,
     memory: LogicalMemory,
@@ -73,6 +75,19 @@ impl LogicalMemory {
         }
         self.expired_through = Some(now);
         usize::try_from(self.bytes).unwrap_or(usize::MAX)
+    }
+}
+
+impl Default for Dataset {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            expired_keys: HashSet::new(),
+            track_expired_keys: true,
+            scan: Arc::default(),
+            memory: LogicalMemory::default(),
+            edited: HashSet::new(),
+        }
     }
 }
 
@@ -207,10 +222,26 @@ impl Dataset {
         Some(entry)
     }
 
+    pub fn mark_expired(&mut self, key: &[u8]) {
+        if self.track_expired_keys {
+            self.expired_keys.insert(key.to_vec());
+        }
+    }
+
+    pub fn disable_expired_key_tracking(&mut self) {
+        self.track_expired_keys = false;
+        self.expired_keys.clear();
+    }
+
+    pub fn take_expired_keys(&mut self) -> HashSet<Vec<u8>> {
+        std::mem::take(&mut self.expired_keys)
+    }
+
     pub fn clear(&mut self) {
         self.edited.clear();
         self.memory = LogicalMemory::default();
         self.entries.clear();
+        self.expired_keys.clear();
         let scan = Arc::make_mut(&mut self.scan);
         scan.tokens.clear();
         scan.keys.clear();
@@ -231,6 +262,7 @@ impl Dataset {
 
     pub fn replace(&mut self, entries: HashMap<Vec<u8>, Entry>) {
         // Preserve cursors for keys shared by the old and new replica state.
+        self.expired_keys.clear();
         let scan = Arc::make_mut(&mut self.scan);
         scan.tokens.retain(|key, token| {
             if entries.contains_key(key.as_ref()) {
@@ -270,6 +302,7 @@ impl Dataset {
             };
             previous.push((key, old));
         }
+
         if let Some(path) = snapshot_path {
             if let Err(error) =
                 persistence::encode(&self.entries).and_then(|bytes| persistence::save(path, &bytes))
@@ -309,6 +342,7 @@ impl Dataset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collections::{FieldDeadline, HashValue};
     use crate::{eviction::dataset_bytes_at, Deadline, Value};
     use std::time::Duration;
 
@@ -428,5 +462,67 @@ mod tests {
         check(&mut dataset, now);
         dataset.replace(HashMap::from([(a, string(b"reload", None))]));
         check(&mut dataset, now);
+    }
+
+    #[test]
+    fn passive_expiry_tracks_changes_and_preserves_accounting() {
+        let now = Instant::now();
+        let deadline = FieldDeadline {
+            at: now,
+            unix_ms: 0,
+        };
+        let mut partial = HashValue::default();
+        partial.insert(b"old".to_vec(), b"expired".to_vec());
+        partial.insert(b"keep".to_vec(), b"live".to_vec());
+        partial.set_deadline(b"old", Some(deadline));
+        let mut empty = HashValue::default();
+        empty.insert(b"old".to_vec(), b"expired".to_vec());
+        empty.set_deadline(b"old", Some(deadline));
+        let mut live = HashValue::default();
+        live.insert(b"keep".to_vec(), b"live".to_vec());
+
+        let mut dataset = Dataset::default();
+        for (key, hash) in [
+            (b"partial".as_slice(), partial),
+            (b"empty".as_slice(), empty),
+            (b"live".as_slice(), live),
+        ] {
+            dataset.insert(
+                key.to_vec(),
+                Entry {
+                    value: Value::Hash(hash),
+                    expires_at: None,
+                },
+            );
+        }
+        dataset.insert(b"expired".to_vec(), string(b"value", Some(now)));
+        dataset.logical_bytes_at(Instant::now());
+
+        crate::remove_expired(&mut dataset, b"live");
+        assert!(!dataset.edited.contains(b"live".as_slice()));
+        crate::remove_expired(&mut dataset, b"partial");
+        crate::remove_expired(&mut dataset, b"empty");
+        crate::remove_expired(&mut dataset, b"expired");
+        assert!(matches!(
+            &dataset.get(b"partial".as_slice()).unwrap().value,
+            Value::Hash(hash) if hash.len() == 1 && hash.contains_key(b"keep".as_slice())
+        ));
+        assert!(!dataset.contains_key(b"empty".as_slice()));
+        assert!(!dataset.contains_key(b"expired".as_slice()));
+        assert_eq!(
+            dataset.take_expired_keys(),
+            HashSet::from([b"partial".to_vec(), b"empty".to_vec(), b"expired".to_vec()])
+        );
+        check(&mut dataset, Instant::now());
+    }
+
+    #[test]
+    fn disabled_expiry_tracking_drops_existing_records_and_ignores_new_ones() {
+        let mut dataset = Dataset::default();
+        dataset.mark_expired(b"before");
+        dataset.disable_expired_key_tracking();
+        dataset.mark_expired(b"after");
+
+        assert!(dataset.take_expired_keys().is_empty());
     }
 }

@@ -165,9 +165,50 @@ pub fn parse_cursor_u64(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
+const UNKNOWN_COMMAND_LIMIT: usize = 128;
+
 pub fn error(message: &str) -> Vec<u8> {
     let message = message.replace(['\r', '\n'], " ");
     format!("-ERR {message}\r\n").into_bytes()
+}
+
+pub fn unknown_command(command: &[Vec<u8>]) -> Vec<u8> {
+    let mut response = b"-ERR unknown command '".to_vec();
+    if let Some(name) = command.first() {
+        append_sanitized(&mut response, name, UNKNOWN_COMMAND_LIMIT);
+    }
+    response.push(b'\'');
+    if command.len() > 1 {
+        response.extend_from_slice(b", with args beginning with: ");
+        let mut args_len = 0usize;
+        for arg in &command[1..] {
+            if args_len >= UNKNOWN_COMMAND_LIMIT {
+                break;
+            }
+            let remaining = UNKNOWN_COMMAND_LIMIT - args_len;
+            let start = response.len();
+            response.push(b'\'');
+            append_sanitized(&mut response, arg, remaining);
+            response.extend_from_slice(b"' ");
+            args_len += response.len() - start;
+        }
+    }
+    response.extend_from_slice(b"\r\n");
+    response
+}
+
+fn append_sanitized(out: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    let prefix = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .map_or(bytes, |end| &bytes[..end]);
+    for &byte in &prefix[..prefix.len().min(limit)] {
+        out.push(if matches!(byte, b'\r' | b'\n') {
+            b' '
+        } else {
+            byte
+        });
+    }
 }
 
 pub fn unknown_subcommand(parent: &str, name: &[u8]) -> Vec<u8> {

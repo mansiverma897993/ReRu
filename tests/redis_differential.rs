@@ -1451,3 +1451,43 @@ fn replicaof_replies_on_a_primary_match_redis_8() {
         compare(&mut ours, &mut redis, command);
     }
 }
+
+#[test]
+fn unknown_command_errors_match_redis_8() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    let long_name = [b'A'; 129];
+    let long_arg = [b'x'; 130];
+    let arg70_a = [b'a'; 70];
+    let arg70_b = [b'b'; 70];
+    let arg124 = [b'a'; 124];
+    let arg125 = [b'a'; 125];
+    for command in [
+        &[b"FOO".as_slice()][..],
+        &[b""],
+        &[b"FOO", b"a", b"b"],
+        &[b"FOO", b"", b"a"],
+        &[&long_name],
+        &[b"FOO", &long_arg],
+        &[b"FOO", &arg70_a, &arg70_b],
+        &[b"FOO", &arg124, b"xyz"],
+        &[b"FOO", &arg125, b"xyz"],
+        &[b"FOO\r\nBAR"],
+        &[b"FOO", b"a\r\nb", b"c\nd"],
+        &[b"F\xffO", b"a\xfe\xfdb"],
+        &[b"F\x00O", b"a\x00b", b"c"],
+    ] {
+        compare(&mut ours, &mut redis, command);
+    }
+    for command in [
+        &[b"MULTI".as_slice()][..],
+        &[b"FOO", b"a", b"b"],
+        &[b"EXEC"],
+    ] {
+        compare(&mut ours, &mut redis, command);
+    }
+}

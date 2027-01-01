@@ -338,12 +338,41 @@ fn add_flags_count_new_or_changed_members_and_reject_conflicts() {
     );
     assert_eq!(c.call(&[b"ZADD", b"z", b"INCR", b"2", b"a"]), bulk(b"4"));
     assert_eq!(c.call(&[b"ZINCRBY", b"z", b"-1", b"a"]), bulk(b"3"));
-    for args in [
-        &[b"ZADD".as_slice(), b"z", b"NX", b"XX", b"1", b"x"][..],
-        &[b"ZADD".as_slice(), b"z", b"GT", b"LT", b"1", b"x"][..],
-        &[b"ZADD".as_slice(), b"z", b"INCR", b"1", b"x", b"2", b"y"][..],
+}
+
+#[test]
+fn zadd_option_errors_preserve_members_and_scores() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"ZADD", b"z", b"7", b"a"]), integer(1));
+
+    let nx_xx = "ERR XX and NX options at the same time are not compatible";
+    let comparison = "ERR GT, LT, and/or NX options at the same time are not compatible";
+    let incr = "ERR INCR option supports a single increment-element pair";
+    for (command, expected) in [
+        ("ZADD z NX XX 1 a", nx_xx),
+        ("ZADD z NX GT 1 a", comparison),
+        ("ZADD z NX LT 1 a", comparison),
+        ("ZADD z GT LT 1 a", comparison),
+        ("ZADD z INCR 1 a 2 b", incr),
+        ("ZADD z NX XX 1", "ERR syntax error"),
+        ("ZADD z NX XX GT 1 a", nx_xx),
+        ("ZADD z NX GT INCR bad a 2 b", comparison),
+        ("ZADD z INCR bad a 2 b", incr),
     ] {
-        assert!(matches!(c.call(args), Reply::Error(_)));
+        let args: Vec<_> = command
+            .split_ascii_whitespace()
+            .map(str::as_bytes)
+            .collect();
+        assert_eq!(
+            c.call(&args),
+            Reply::Error(expected.as_bytes().to_vec()),
+            "{command}"
+        );
+        assert_eq!(
+            c.call(&[b"ZRANGE", b"z", b"0", b"-1", b"WITHSCORES"]),
+            array(vec![bulk(b"a"), bulk(b"7")])
+        );
     }
 }
 

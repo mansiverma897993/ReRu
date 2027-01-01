@@ -137,3 +137,68 @@ fn slow_commands_record_one_sample_and_disabling_keeps_history() {
     assert_eq!(client.call(&[b"KEYS", b"*"]), keys);
     assert_eq!(client.call(&[b"LATENCY", b"HISTORY", b"command"]), history);
 }
+
+#[test]
+fn diagnostic_help_is_keyless_and_queues_on_a_read_only_replica() {
+    let primary = Server::start();
+    let replica = Server::start_with(&["--replicaof", "127.0.0.1", &primary.port.to_string()]);
+    let mut c = Client::new(&replica);
+    for (parent, name, lines) in [
+        (
+            "slowlog",
+            "slowlog|help",
+            &[
+                "SLOWLOG HELP",
+                "SLOWLOG GET [count]",
+                "SLOWLOG LEN",
+                "SLOWLOG RESET",
+            ][..],
+        ),
+        (
+            "latency",
+            "latency|help",
+            &[
+                "LATENCY HELP",
+                "LATENCY HISTOGRAM [command ...]",
+                "LATENCY LATEST",
+                "LATENCY HISTORY <event>",
+                "LATENCY RESET [event ...]",
+            ][..],
+        ),
+    ] {
+        let help = array(
+            lines
+                .iter()
+                .map(|line| Reply::Simple(line.as_bytes().to_vec()))
+                .collect(),
+        );
+        let cmd = [parent.as_bytes(), b"Help"];
+        assert_eq!(c.call(&cmd), help);
+        let Reply::Array(Some(entries)) = c.call(&[b"COMMAND", b"INFO", name.as_bytes()]) else {
+            panic!("expected metadata for {name}");
+        };
+        let [Reply::Array(Some(fields))] = entries.as_slice() else {
+            panic!("missing metadata for {name}");
+        };
+        assert_eq!(fields[0], bulk(name.as_bytes()));
+        assert_eq!(fields[1], Reply::Integer(2));
+        assert_eq!(
+            fields[3..6],
+            [Reply::Integer(0), Reply::Integer(0), Reply::Integer(0)]
+        );
+        let invalid = [parent.as_bytes(), b"HELP", b"extra"];
+        let error = Reply::Error(
+            format!("ERR wrong number of arguments for '{name}' command").into_bytes(),
+        );
+        assert_eq!(c.call(&invalid), error);
+        assert_eq!(c.call(&[b"MULTI"]), ok());
+        assert_eq!(c.call(&invalid), error);
+        assert_eq!(
+            c.call(&[b"EXEC"]),
+            Reply::Error(b"EXECABORT Transaction discarded because of previous errors.".to_vec())
+        );
+        assert_eq!(c.call(&[b"MULTI"]), ok());
+        assert_eq!(c.call(&cmd), client::queued());
+        assert_eq!(c.call(&[b"EXEC"]), array(vec![help]));
+    }
+}

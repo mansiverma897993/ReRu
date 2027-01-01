@@ -194,11 +194,23 @@ impl Cluster {
         let Some(subcommand) = command.get(1) else {
             return protocol::error("wrong number of arguments for 'cluster' command");
         };
+        if subcommand.eq_ignore_ascii_case(b"INFO") {
+            if command.len() != 2 {
+                return protocol::error("wrong number of arguments for 'cluster|info' command");
+            }
+            return self.info();
+        }
         if subcommand.eq_ignore_ascii_case(b"KEYSLOT") {
             if command.len() != 3 {
                 return protocol::error("wrong number of arguments for 'cluster|keyslot' command");
             }
             return format!(":{}\r\n", key_slot(&command[2])).into_bytes();
+        }
+        if subcommand.eq_ignore_ascii_case(b"NODES") {
+            if command.len() != 2 {
+                return protocol::error("wrong number of arguments for 'cluster|nodes' command");
+            }
+            return self.nodes();
         }
         if subcommand.eq_ignore_ascii_case(b"SHARDS") {
             if command.len() != 2 {
@@ -509,6 +521,71 @@ impl Cluster {
             ])
         }))
     }
+
+    fn info(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap();
+        let assigned = state.owner.len();
+        let size = (0..self.nodes.len())
+            .filter(|&index| state.owner.iter().any(|&owner| usize::from(owner) == index))
+            .count();
+        let report = format!(
+            "cluster_state:ok\r\n\
+             cluster_slots_assigned:{assigned}\r\n\
+             cluster_slots_ok:{assigned}\r\n\
+             cluster_slots_pfail:0\r\n\
+             cluster_slots_fail:0\r\n\
+             cluster_known_nodes:{}\r\n\
+             cluster_size:{size}\r\n\
+             cluster_current_epoch:0\r\n\
+             cluster_my_epoch:0\r\n",
+            self.nodes.len()
+        );
+        protocol::bulk(report.as_bytes())
+    }
+
+    fn nodes(&self) -> Vec<u8> {
+        use std::fmt::Write as _;
+        let state = self.state.lock().unwrap();
+        let slot_ranges = ranges(&state.owner);
+        let mut output = String::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let flags = if index == self.local {
+                "myself,master"
+            } else {
+                "master"
+            };
+            let _ = write!(
+                output,
+                "{} {}:{}@0 {flags} - 0 0 0 connected",
+                node.id,
+                node.address.ip(),
+                node.address.port()
+            );
+            for &(first, last, owner) in &slot_ranges {
+                if owner == index {
+                    if first == last {
+                        let _ = write!(output, " {first}");
+                    } else {
+                        let _ = write!(output, " {first}-{last}");
+                    }
+                }
+            }
+            if index == self.local {
+                for slot in 0..SLOT_COUNT as usize {
+                    let target = state.migrating[slot];
+                    if target != NONE {
+                        let _ = write!(output, " [{slot}->-{}]", self.nodes[target as usize].id);
+                    }
+                    let source = state.importing[slot];
+                    if source != NONE {
+                        let _ = write!(output, " [{slot}-<-{}]", self.nodes[source as usize].id);
+                    }
+                }
+            }
+            output.push('\n');
+        }
+        protocol::bulk(output.as_bytes())
+    }
 }
 
 pub(crate) fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
@@ -518,7 +595,9 @@ pub(crate) fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     Some(match command.get(1).map(Vec::as_slice) {
         Some(subcommand) if subcommand.eq_ignore_ascii_case(b"KEYSLOT") => command.len() == 3,
         Some(subcommand)
-            if subcommand.eq_ignore_ascii_case(b"SHARDS")
+            if subcommand.eq_ignore_ascii_case(b"INFO")
+                || subcommand.eq_ignore_ascii_case(b"NODES")
+                || subcommand.eq_ignore_ascii_case(b"SHARDS")
                 || subcommand.eq_ignore_ascii_case(b"SLOTS") =>
         {
             command.len() == 2

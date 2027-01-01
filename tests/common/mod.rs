@@ -42,9 +42,15 @@ impl Server {
     /// port and keeps the listener open, so two tests can never race for the
     /// same port and kill each other's server.
     pub fn start_with(extra_args: &[&str]) -> Self {
+        Self::start_with_env(extra_args, &[])
+    }
+
+    pub fn start_with_env(extra_args: &[&str], env_vars: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_reru"))
             .args(["--port", "0"])
             .args(extra_args)
+            .env_remove("RERU_AOF_FAULTS")
+            .envs(env_vars.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()

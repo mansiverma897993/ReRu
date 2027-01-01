@@ -4,17 +4,164 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 static REWRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const HEALTHY: u8 = 0;
+const REPAIRABLE: u8 = 1;
+const NEEDS_REWRITE: u8 = 2;
+// Same encoded length as EXEC, so it can replace a commit marker in place.
+const VOIDED_COMMIT: &[u8] = b"VOID";
 
 pub struct Rewrite {
     running: AtomicBool,
     last_ok: AtomicBool,
     completed: AtomicU64,
     base_size: AtomicU64,
+}
+
+pub struct State {
+    pub last_synced_pos: AtomicU64,
+    health: AtomicU8,
+    failures: AtomicU64,
+    append_failures: AtomicU64,
+    repairs: AtomicU64,
+    last_error: Mutex<String>,
+    #[cfg(debug_assertions)]
+    faults: FaultInjection,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            last_synced_pos: AtomicU64::new(0),
+            health: AtomicU8::new(HEALTHY),
+            failures: AtomicU64::new(0),
+            append_failures: AtomicU64::new(0),
+            repairs: AtomicU64::new(0),
+            last_error: Mutex::new(String::new()),
+            #[cfg(debug_assertions)]
+            faults: FaultInjection::from_env(),
+        }
+    }
+}
+
+impl State {
+    pub fn is_failed(&self) -> bool {
+        self.health.load(Ordering::Acquire) != HEALTHY
+    }
+
+    pub fn fail(&self, level: u8, error: &io::Error) {
+        self.health.fetch_max(level, Ordering::AcqRel);
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        *self.last_error.lock().unwrap() = error.to_string();
+    }
+
+    pub fn reset(&self, size: u64) {
+        self.last_synced_pos.store(size, Ordering::Release);
+        self.health.store(HEALTHY, Ordering::Release);
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.health.load(Ordering::Acquire) {
+            HEALTHY => "ok",
+            REPAIRABLE => "repairable",
+            _ => "needs_rewrite",
+        }
+    }
+
+    fn last_error(&self) -> String {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    fn append_failure_count(&self) -> u64 {
+        self.append_failures.load(Ordering::Acquire)
+    }
+
+    fn repair_count(&self) -> u64 {
+        self.repairs.load(Ordering::Acquire)
+    }
+
+    #[cfg(debug_assertions)]
+    fn append_faults(&self) -> (bool, bool) {
+        let attempt = self.faults.append_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        (
+            self.faults.short_write_at == Some(attempt),
+            self.faults.sync_at == Some(attempt),
+        )
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn append_faults(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    #[cfg(debug_assertions)]
+    fn fail_truncate(&self) -> bool {
+        let mut remaining = self.faults.truncate_remaining.load(Ordering::Relaxed);
+        while remaining != 0 {
+            match self.faults.truncate_remaining.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => remaining = current,
+            }
+        }
+        false
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn fail_truncate(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(debug_assertions)]
+struct FaultInjection {
+    short_write_at: Option<u64>,
+    sync_at: Option<u64>,
+    truncate_remaining: AtomicU64,
+    append_attempts: AtomicU64,
+}
+
+#[cfg(debug_assertions)]
+impl FaultInjection {
+    fn from_env() -> Self {
+        let mut short_write_at = None;
+        let mut sync_at = None;
+        let mut truncate_remaining = 0;
+        if let Ok(value) = std::env::var("RERU_AOF_FAULTS") {
+            for setting in value.split(',') {
+                let Some((name, value)) = setting.trim().split_once('=') else {
+                    continue;
+                };
+                let Ok(count) = value.trim().parse::<u64>() else {
+                    continue;
+                };
+                if count == 0 {
+                    continue;
+                }
+                match name.trim() {
+                    "short_write" => short_write_at = Some(count),
+                    "sync" => sync_at = Some(count),
+                    "truncate" => truncate_remaining = count,
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            short_write_at,
+            sync_at,
+            truncate_remaining: AtomicU64::new(truncate_remaining),
+            append_attempts: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Default for Rewrite {
@@ -30,17 +177,30 @@ impl Default for Rewrite {
 
 pub fn info(store: &Store) -> String {
     let state = &store.aof_rewrite;
+    let write_error: String = store
+        .aof_state
+        .last_error()
+        .chars()
+        .map(|character| match character {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect();
     let size = store
         .aof_path
         .as_ref()
         .and_then(|path| fs::metadata(path).ok())
         .map_or(0, |metadata| metadata.len());
-    format!("aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\naof_current_size:{size}\r\naof_base_size:{}\r\n\r\n",
+    format!("aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\naof_current_size:{size}\r\naof_base_size:{}\r\naof_last_write_status:{}\r\naof_write_state:{}\r\naof_last_synced_size:{}\r\naof_write_failures:{}\r\naof_last_write_error:{write_error}\r\n\r\n",
         u8::from(store.aof_path.is_some()),
         u8::from(state.running.load(Ordering::Acquire)),
         if state.last_ok.load(Ordering::Relaxed) { "ok" } else { "err" },
         state.completed.load(Ordering::Relaxed),
-        state.base_size.load(Ordering::Relaxed))
+        state.base_size.load(Ordering::Relaxed),
+        if store.aof_state.is_failed() { "err" } else { "ok" },
+        store.aof_state.label(),
+        store.aof_state.last_synced_pos.load(Ordering::Acquire),
+        store.aof_state.failures.load(Ordering::Relaxed))
 }
 
 struct Temporary(PathBuf);
@@ -50,37 +210,97 @@ impl Drop for Temporary {
     }
 }
 
-// Caller holds command_gate so no append can race with copying the tail or
-// replacing the file. Close all handles before rename for Windows compatibility.
-fn install_rewrite(path: &Path, temporary: &Path, offset: u64) -> io::Result<u64> {
-    let mut original = File::open(path)?;
-    if original.metadata()?.len() < offset {
-        return Err(invalid("AOF shrank during rewrite"));
+fn verify_rewrite_snapshot(
+    state: &State,
+    snapshot_append_failures: u64,
+    snapshot_repairs: u64,
+) -> io::Result<()> {
+    if state.append_failure_count() != snapshot_append_failures
+        || state.repair_count() != snapshot_repairs
+    {
+        return Err(invalid(
+            "AOF state changed while rewrite snapshot was being written",
+        ));
     }
-    original.seek(SeekFrom::Start(offset))?;
-    let mut output = OpenOptions::new().append(true).open(temporary)?;
-    io::copy(&mut original, &mut output)?;
-    output.sync_all()?;
-    let size = output.metadata()?.len();
-    drop(original);
-    drop(output);
-    fs::rename(temporary, path)?;
-    // Sync the directory entry after rename on Unix. Windows directory fsync is
-    // unavailable through std; power-loss durability there is filesystem-dependent.
-    #[cfg(unix)]
+    Ok(())
+}
+
+// Sync the directory entry after rename on Unix. Windows directory fsync is
+// unavailable through std; power-loss durability there is filesystem-dependent.
+#[cfg(unix)]
+fn sync_rewrite_directory(path: &Path) -> io::Result<()> {
     File::open(
         path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
     )?
-    .sync_all()?;
+    .sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_rewrite_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+// Caller holds command_gate so no append can race with copying the tail or
+// replacing the file. Close all handles before rename for Windows compatibility.
+fn install_rewrite(
+    path: &Path,
+    temporary: &Path,
+    offset: Option<u64>,
+    state: &State,
+) -> io::Result<u64> {
+    install_rewrite_with_sync(path, temporary, offset, state, sync_rewrite_directory)
+}
+
+fn install_rewrite_with_sync(
+    path: &Path,
+    temporary: &Path,
+    offset: Option<u64>,
+    state: &State,
+    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut output = OpenOptions::new().append(true).open(temporary)?;
+    if let Some(offset) = offset {
+        let mut original = File::open(path)?;
+        if original.metadata()?.len() < offset {
+            return Err(invalid("AOF shrank during rewrite"));
+        }
+        original.seek(SeekFrom::Start(offset))?;
+        io::copy(&mut original, &mut output)?;
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(invalid("AOF disappeared during rewrite"));
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(invalid("AOF reappeared during rewrite")),
+        }
+    }
+    output.sync_all()?;
+    let size = output.metadata()?.len();
+    drop(output);
+    if offset.is_some() {
+        fs::rename(temporary, path)?;
+    } else {
+        fs::hard_link(temporary, path)?;
+    }
+    state.reset(size);
+    sync_directory(path)?;
     Ok(size)
 }
 
 fn rewrite_file(
     path: &Path,
     entries: HashMap<Vec<u8>, Entry>,
-    offset: u64,
+    offset: Option<u64>,
+    snapshot_append_failures: u64,
+    snapshot_repairs: u64,
     store: &Store,
 ) -> io::Result<u64> {
     let mut name = path
@@ -119,7 +339,25 @@ fn rewrite_file(
     drop(file);
     result?;
     let _gate = store.command_gate.lock().unwrap();
-    install_rewrite(path, &temporary.0, offset)
+    // A later append failure may leave bytes outside both the snapshot and the
+    // copied tail, while a failed repair alone leaves that snapshot valid.
+    verify_rewrite_snapshot(&store.aof_state, snapshot_append_failures, snapshot_repairs)?;
+    install_rewrite(path, &temporary.0, offset, &store.aof_state)?;
+    let changed_keys = crate::take_changed_keys(store);
+    if !store.read_only() && !changed_keys.is_empty() {
+        // Persist mutations that ran after the snapshot but have not reached
+        // their normal save point before releasing the gate.
+        let entries = store.entries.lock().unwrap();
+        store.expiry.update(&entries, &changed_keys);
+        if let Err(error) = append(path, &changed_keys, &entries, &store.aof_state) {
+            store.pending_keys.lock().unwrap().extend(changed_keys);
+            return Err(error);
+        }
+    }
+    if let Err(error) = crate::publish_replica_delta(store, &changed_keys) {
+        eprintln!("AOF rewrite replica publish failed: {error}");
+    }
+    Ok(store.aof_state.last_synced_pos.load(Ordering::Acquire))
 }
 
 // Caller holds command_gate while taking the snapshot and its matching log offset.
@@ -134,19 +372,35 @@ pub fn bgrewrite(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         return protocol::error("Background append only file rewriting already in progress");
     }
     let offset = match fs::metadata(&path) {
-        Ok(metadata) => metadata.len(),
+        Ok(metadata) => Some(metadata.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            store
+                .aof_state
+                .health
+                .store(NEEDS_REWRITE, Ordering::Release);
+            None
+        }
         Err(_) => {
             store.aof_rewrite.last_ok.store(false, Ordering::Relaxed);
             store.aof_rewrite.running.store(false, Ordering::Release);
             return protocol::error("Cannot read append only file");
         }
     };
+    let snapshot_append_failures = store.aof_state.append_failure_count();
+    let snapshot_repairs = store.aof_state.repair_count();
     let entries = store.entries.lock().unwrap().snapshot();
     let worker_store = Arc::clone(store);
     let result = std::thread::Builder::new()
         .name("aof-rewrite".into())
         .spawn(move || {
-            let result = rewrite_file(&path, entries, offset, &worker_store);
+            let result = rewrite_file(
+                &path,
+                entries,
+                offset,
+                snapshot_append_failures,
+                snapshot_repairs,
+                &worker_store,
+            );
             let state = &worker_store.aof_rewrite;
             match result {
                 Ok(size) => {
@@ -441,32 +695,203 @@ fn append_stream(output: &mut Vec<u8>, key: &[u8], stream: &crate::streams::Stre
     );
 }
 
+pub fn admit(path: &Path, state: &State) -> io::Result<()> {
+    match state.health.load(Ordering::Acquire) {
+        NEEDS_REWRITE => return Err(invalid("AOF requires rewrite")),
+        REPAIRABLE => return repair(path, state),
+        _ => {}
+    }
+
+    // Healthy admission verifies the durable boundary without requiring write
+    // permission. The append itself reports a newly denied write; later
+    // commands are then refused before mutation.
+    let length = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            state.fail(REPAIRABLE, &error);
+            return Err(error);
+        }
+    };
+    let synced = state.last_synced_pos.load(Ordering::Acquire);
+    if length < synced {
+        let error = invalid("AOF is shorter than the last synced position");
+        state.fail(NEEDS_REWRITE, &error);
+        return Err(error);
+    }
+    if length > synced {
+        let error = invalid("AOF has unverified bytes past the last synced position");
+        state.fail(REPAIRABLE, &error);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn repair(path: &Path, state: &State) -> io::Result<()> {
+    let synced = state.last_synced_pos.load(Ordering::Acquire);
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            state.fail(REPAIRABLE, &error);
+            return Err(error);
+        }
+    };
+    let length = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            state.fail(REPAIRABLE, &error);
+            return Err(error);
+        }
+    };
+    if length < synced {
+        let error = invalid("AOF is shorter than the last synced position");
+        state.fail(NEEDS_REWRITE, &error);
+        return Err(error);
+    }
+
+    let result = if state.fail_truncate() {
+        Err(io::Error::other("injected AOF truncate failure"))
+    } else {
+        file.set_len(synced)
+            .and_then(|()| file.sync_data())
+            .and_then(|()| file.metadata())
+            .and_then(|metadata| {
+                if metadata.len() == synced {
+                    Ok(())
+                } else {
+                    Err(invalid("AOF repair did not restore the synced length"))
+                }
+            })
+    };
+    if let Err(error) = result {
+        state.fail(REPAIRABLE, &error);
+        return Err(error);
+    }
+    state
+        .health
+        .compare_exchange(REPAIRABLE, HEALTHY, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| invalid("AOF state changed during repair"))?;
+    state.repairs.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
 pub fn append(
     path: &Path,
     changed_keys: &[Vec<u8>],
     entries: &HashMap<Vec<u8>, Entry>,
+    state: &State,
 ) -> io::Result<()> {
-    let mut output = Vec::new();
-    command(&mut output, &[b"MULTI"]);
+    admit(path, state)?;
+    if let Err(error) = append_inner(path, changed_keys, entries, state) {
+        state.append_failures.fetch_add(1, Ordering::Release);
+        if state.health.load(Ordering::Acquire) != NEEDS_REWRITE {
+            state.fail(REPAIRABLE, &error);
+            if let Err(repair_error) = rollback(path, state) {
+                eprintln!("AOF rollback failed after append error ({error}): {repair_error}");
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn rollback(path: &Path, state: &State) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let synced = state.last_synced_pos.load(Ordering::Acquire);
+    if state.fail_truncate() {
+        return Err(io::Error::other("injected AOF truncate failure"));
+    }
+    file.set_len(synced)?;
+    file.sync_data()?;
+    let verified = file.metadata()?.len();
+    if verified != synced {
+        return Err(invalid("AOF rollback did not restore the synced length"));
+    }
+    Ok(())
+}
+
+// Turn the batch back into an open transaction, which replay discards.
+// This overwrites in place and so does not depend on truncation working.
+fn void_commit(file: &mut File, offset: u64) -> io::Result<()> {
+    let mut marker = Vec::new();
+    command(&mut marker, &[VOIDED_COMMIT]);
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&marker)?;
+    file.sync_data()
+}
+
+fn append_inner(
+    path: &Path,
+    changed_keys: &[Vec<u8>],
+    entries: &HashMap<Vec<u8>, Entry>,
+    state: &State,
+) -> io::Result<()> {
+    let synced = state.last_synced_pos.load(Ordering::Acquire);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let current = file.metadata()?.len();
+    if current < synced {
+        let error = invalid("AOF shrank below the last synced position");
+        state.fail(NEEDS_REWRITE, &error);
+        return Err(error);
+    }
+    if current > synced {
+        return Err(invalid(
+            "AOF has unverified bytes past the last synced position",
+        ));
+    }
+
+    let mut body = Vec::new();
+    command(&mut body, &[b"MULTI"]);
     let mut keys = changed_keys.to_vec();
     keys.sort();
     let now = Instant::now();
     for key in keys {
-        command(&mut output, &[b"DEL", &key]);
+        command(&mut body, &[b"DEL", &key]);
         if let Some(entry) = entries
             .get(&key)
             .filter(|entry| entry.expires_at.is_none_or(|deadline| deadline.at > now))
         {
-            append_value(&mut output, &key, entry)?;
+            append_value(&mut body, &key, entry)?;
         }
     }
-    command(&mut output, &[b"EXEC"]);
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let original_len = file.metadata()?.len();
-    if let Err(error) = file.write_all(&output).and_then(|_| file.sync_data()) {
-        let _ = file.set_len(original_len);
+    let body_end = synced
+        .checked_add(body.len() as u64)
+        .ok_or_else(|| invalid("AOF position overflow"))?;
+    let mut transaction = body;
+    command(&mut transaction, &[b"EXEC"]);
+    let expected = synced
+        .checked_add(transaction.len() as u64)
+        .ok_or_else(|| invalid("AOF position overflow"))?;
+    file.seek(SeekFrom::Start(synced))?;
+    let (short_write, fail_sync) = state.append_faults();
+    if short_write {
+        let half = transaction.len() / 2;
+        file.write_all(&transaction[..half])?;
+        return Err(io::Error::other("injected AOF short write"));
+    }
+    file.write_all(&transaction)?;
+    let committed = (|| {
+        if fail_sync {
+            return Err(io::Error::other("injected AOF sync failure"));
+        }
+        file.sync_data()?;
+        if file.metadata()?.len() != expected {
+            return Err(invalid("AOF length differs after append"));
+        }
+        Ok(())
+    })();
+    if let Err(error) = committed {
+        // Replay would accept this batch if the later truncation also failed.
+        if let Err(void_error) = void_commit(&mut file, body_end) {
+            eprintln!("AOF commit marker could not be voided ({error}): {void_error}");
+        }
         return Err(error);
     }
+    state.last_synced_pos.store(expected, Ordering::Release);
     Ok(())
 }
 
@@ -551,13 +976,16 @@ pub fn replay(path: &Path, store: &Store) -> io::Result<()> {
         }
     }
     if partial_tail || transaction.is_some() {
+        if store.aof_state.fail_truncate() {
+            return Err(io::Error::other("injected AOF truncate failure"));
+        }
         reader.get_mut().set_len(committed)?;
+        reader.get_mut().sync_data()?;
     }
     store.pending_keys.lock().unwrap().clear();
-    store
-        .aof_rewrite
-        .base_size
-        .store(reader.get_ref().metadata()?.len(), Ordering::Relaxed);
+    let size = reader.get_ref().metadata()?.len();
+    store.aof_rewrite.base_size.store(size, Ordering::Relaxed);
+    store.aof_state.reset(size);
     Ok(())
 }
 
@@ -726,7 +1154,7 @@ mod tests {
         fs::write(&temp, b"compacted-base").unwrap();
         let expected = b"compacted-basenew-writes\0\xff";
         assert_eq!(
-            install_rewrite(&path, &temp, 11).unwrap(),
+            install_rewrite(&path, &temp, Some(11), &State::default()).unwrap(),
             expected.len() as u64
         );
         assert_eq!(fs::read(&path).unwrap(), expected);
@@ -740,11 +1168,102 @@ mod tests {
         fs::write(&path, b"keep-original").unwrap();
         fs::write(&temp, b"replacement").unwrap();
         let guard = Temporary(temp.clone());
-        assert!(install_rewrite(&path, &temp, 100).is_err());
+        assert!(install_rewrite(&path, &temp, Some(100), &State::default()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"keep-original");
         drop(guard);
         assert!(!temp.exists());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn missing_source_install_does_not_replace_a_reappeared_aof() {
+        let (path, temp) = paths();
+        fs::write(&path, b"reappeared-aof").unwrap();
+        fs::write(&temp, b"replacement").unwrap();
+        let guard = Temporary(temp.clone());
+        assert!(install_rewrite(&path, &temp, None, &State::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"reappeared-aof");
+        drop(guard);
+        assert!(!temp.exists());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn directory_sync_error_keeps_the_installed_aof_boundary() {
+        let (path, temp) = paths();
+        fs::write(&path, b"old-logtail").unwrap();
+        fs::write(&temp, b"base").unwrap();
+        let guard = Temporary(temp.clone());
+        let state = State::default();
+        state.last_synced_pos.store(7, Ordering::Release);
+
+        let result = install_rewrite_with_sync(&path, &temp, Some(7), &state, |_| {
+            Err(io::Error::other("injected directory sync failure"))
+        });
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "injected directory sync failure"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"basetail");
+        assert_eq!(state.last_synced_pos.load(Ordering::Acquire), 8);
+        assert_eq!(state.label(), "ok");
+        drop(guard);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn successful_repair_during_rewrite_invalidates_its_snapshot() {
+        let (path, _) = paths();
+        fs::write(&path, b"safe-tail").unwrap();
+        let state = State::default();
+        state.last_synced_pos.store(4, Ordering::Release);
+        state.health.store(REPAIRABLE, Ordering::Release);
+        let snapshot_append_failures = state.append_failure_count();
+        let snapshot_repairs = state.repair_count();
+
+        repair(&path, &state).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"safe");
+        assert_eq!(state.repair_count(), snapshot_repairs + 1);
+        assert!(
+            verify_rewrite_snapshot(&state, snapshot_append_failures, snapshot_repairs).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"safe");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_repair_does_not_invalidate_rewrite_snapshot() {
+        let (path, _) = paths();
+        let state = State::default();
+        state.health.store(REPAIRABLE, Ordering::Release);
+        let snapshot_append_failures = state.append_failure_count();
+        let snapshot_repairs = state.repair_count();
+
+        for _ in 0..3 {
+            assert!(repair(&path, &state).is_err());
+        }
+        assert_eq!(state.failures.load(Ordering::Acquire), 3);
+        assert!(
+            verify_rewrite_snapshot(&state, snapshot_append_failures, snapshot_repairs).is_ok()
+        );
+    }
+
+    #[test]
+    fn append_failure_invalidates_rewrite_snapshot() {
+        let (path, _) = paths();
+        fs::create_dir(&path).unwrap();
+        let state = State::default();
+        state.reset(fs::metadata(&path).unwrap().len());
+        let snapshot_append_failures = state.append_failure_count();
+        let snapshot_repairs = state.repair_count();
+
+        assert!(append(&path, &[], &HashMap::new(), &state).is_err());
+        assert!(
+            verify_rewrite_snapshot(&state, snapshot_append_failures, snapshot_repairs).is_err()
+        );
+        fs::remove_dir(path).unwrap();
     }
 
     #[test]

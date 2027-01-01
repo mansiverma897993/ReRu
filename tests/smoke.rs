@@ -618,7 +618,7 @@ fn discard_and_queue_time_error_abort_transaction() {
         .unwrap();
     read_exact_response(&mut client, b"+QUEUED\r\n");
     client.write_all(&command(&[b"UNKNOWN"])).unwrap();
-    read_exact_response(&mut client, b"-ERR unknown command\r\n");
+    read_exact_response(&mut client, b"-ERR unknown command 'UNKNOWN'\r\n");
     client.write_all(&command(&[b"EXEC"])).unwrap();
     read_exact_response(
         &mut client,

@@ -1241,3 +1241,186 @@ fn keys_in_slot_drive_a_whole_slot_migration() {
         );
     }
 }
+
+#[test]
+fn cluster_info_and_nodes_report_both_nodes_and_slot_migrations() {
+    let first_state = common::temp_path("reru-cluster-nodes-first", ".state");
+    let second_state = common::temp_path("reru-cluster-nodes-second", ".state");
+    let (a, b) = configured_pair(
+        &["--cluster-state", first_state.to_str().unwrap()],
+        &["--cluster-state", second_state.to_str().unwrap()],
+    );
+    let mut left = Client::new(&a);
+    let mut right = Client::new(&b);
+    let left_addr = format!("127.0.0.1:{}@0", a.port);
+    let right_addr = format!("127.0.0.1:{}@0", b.port);
+
+    let expected_info = concat!(
+        "cluster_state:ok\r\n",
+        "cluster_slots_assigned:16384\r\n",
+        "cluster_slots_ok:16384\r\n",
+        "cluster_slots_pfail:0\r\n",
+        "cluster_slots_fail:0\r\n",
+        "cluster_known_nodes:2\r\n",
+        "cluster_size:2\r\n",
+        "cluster_current_epoch:0\r\n",
+        "cluster_my_epoch:0\r\n",
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"INFO"]),
+        Reply::Bulk(Some(expected_info.as_bytes().to_vec()))
+    );
+    assert_eq!(
+        right.call(&[b"CLUSTER", b"INFO"]),
+        Reply::Bulk(Some(expected_info.as_bytes().to_vec()))
+    );
+
+    let expected_left_initial = format!(
+        "{FIRST_ID} {left_addr} myself,master - 0 0 0 connected 0-8191\n\
+         {SECOND_ID} {right_addr} master - 0 0 0 connected 8192-16383\n"
+    );
+    let expected_right_initial = format!(
+        "{FIRST_ID} {left_addr} master - 0 0 0 connected 0-8191\n\
+         {SECOND_ID} {right_addr} myself,master - 0 0 0 connected 8192-16383\n"
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_left_initial.into_bytes()))
+    );
+    assert_eq!(
+        right.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_right_initial.into_bytes()))
+    );
+
+    // Arity errors directly and at MULTI queue time.
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"INFO", b"extra"]),
+        Reply::Error(b"ERR wrong number of arguments for 'cluster|info' command".to_vec())
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"NODES", b"extra"]),
+        Reply::Error(b"ERR wrong number of arguments for 'cluster|nodes' command".to_vec())
+    );
+    assert_eq!(left.call(&[b"MULTI"]), ok());
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"INFO", b"extra"]),
+        Reply::Error(b"ERR wrong number of arguments for 'cluster' command".to_vec())
+    );
+    assert_eq!(
+        left.call(&[b"EXEC"]),
+        Reply::Error(b"EXECABORT Transaction discarded because of previous errors.".to_vec())
+    );
+
+    // Mark slot 5061 as migrating on node A and importing on node B.
+    assert_eq!(
+        left.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"MIGRATING",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(
+        right.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"IMPORTING",
+            FIRST_ID.as_bytes()
+        ]),
+        ok()
+    );
+
+    let expected_left_migrating = format!(
+        "{FIRST_ID} {left_addr} myself,master - 0 0 0 connected 0-8191 [5061->-{SECOND_ID}]\n\
+         {SECOND_ID} {right_addr} master - 0 0 0 connected 8192-16383\n"
+    );
+    let expected_right_importing = format!(
+        "{FIRST_ID} {left_addr} master - 0 0 0 connected 0-8191\n\
+         {SECOND_ID} {right_addr} myself,master - 0 0 0 connected 8192-16383 [5061-<-{FIRST_ID}]\n"
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_left_migrating.into_bytes()))
+    );
+    assert_eq!(
+        right.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_right_importing.into_bytes()))
+    );
+
+    // STABLE clears migrating state without changing ownership.
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"SETSLOT", b"5061", b"STABLE"]),
+        ok()
+    );
+    let expected_left_stable = format!(
+        "{FIRST_ID} {left_addr} myself,master - 0 0 0 connected 0-8191\n\
+         {SECOND_ID} {right_addr} master - 0 0 0 connected 8192-16383\n"
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_left_stable.into_bytes()))
+    );
+
+    // Transfer ownership of slot 5061 to node B on both nodes.
+    assert_eq!(
+        left.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"NODE",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(
+        right.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"NODE",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+
+    let expected_left_transferred = format!(
+        "{FIRST_ID} {left_addr} myself,master - 0 0 0 connected 0-5060 5062-8191\n\
+         {SECOND_ID} {right_addr} master - 0 0 0 connected 5061 8192-16383\n"
+    );
+    let expected_right_transferred = format!(
+        "{FIRST_ID} {left_addr} master - 0 0 0 connected 0-5060 5062-8191\n\
+         {SECOND_ID} {right_addr} myself,master - 0 0 0 connected 5061 8192-16383\n"
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_left_transferred.into_bytes()))
+    );
+    assert_eq!(
+        right.call(&[b"CLUSTER", b"NODES"]),
+        Reply::Bulk(Some(expected_right_transferred.into_bytes()))
+    );
+    assert_eq!(
+        left.call(&[b"CLUSTER", b"INFO"]),
+        Reply::Bulk(Some(expected_info.as_bytes().to_vec()))
+    );
+
+    drop(a);
+    drop(b);
+    fs::remove_file(first_state).unwrap();
+    fs::remove_file(second_state).unwrap();
+}
+
+#[test]
+fn cluster_info_and_nodes_disabled_in_standalone_mode() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    for sub in [b"INFO".as_slice(), b"NODES"] {
+        assert_eq!(
+            client.call(&[b"CLUSTER", sub]),
+            Reply::Error(b"ERR This instance has cluster support disabled".to_vec())
+        );
+    }
+}
