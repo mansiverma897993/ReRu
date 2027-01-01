@@ -125,7 +125,11 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         Some(name) if name.eq_ignore_ascii_case(b"SET") => {
             command.len() >= 4 && command.len().is_multiple_of(2)
         }
-        Some(name) if name.eq_ignore_ascii_case(b"RESETSTAT") => command.len() == 2,
+        Some(name)
+            if name.eq_ignore_ascii_case(b"RESETSTAT") || name.eq_ignore_ascii_case(b"HELP") =>
+        {
+            command.len() == 2
+        }
         _ => false,
     })
 }
@@ -287,8 +291,22 @@ fn keyspace_summary(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> Keyspace
 }
 
 pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    let help = command
+        .get(1)
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(b"HELP"));
     if valid_arity(command) != Some(true) {
+        if help {
+            return protocol::error("wrong number of arguments for 'config|help' command");
+        }
         return protocol::error("wrong number of arguments for 'config' command");
+    }
+    if help {
+        return protocol::help(&[
+            "CONFIG HELP",
+            "CONFIG GET <pattern> [pattern ...]",
+            "CONFIG SET <name> <value> [name value ...]",
+            "CONFIG RESETSTAT",
+        ]);
     }
     if command[1].eq_ignore_ascii_case(b"RESETSTAT") {
         store.eviction.evicted_keys.store(0, Ordering::Relaxed);
@@ -626,6 +644,7 @@ impl Eviction {
             || name.eq_ignore_ascii_case(b"FLUSHDB")
             || name.eq_ignore_ascii_case(b"FLUSHALL")
             || name.eq_ignore_ascii_case(b"CONFIG")
+            || name.eq_ignore_ascii_case(b"PUBSUB")
             // OBJECT and MEMORY look keys up without touching LRU or LFU state.
             || name.eq_ignore_ascii_case(b"OBJECT")
             || name.eq_ignore_ascii_case(b"MEMORY")

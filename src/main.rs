@@ -1929,6 +1929,12 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
         return Err(protocol::error("Command not allowed inside a transaction"));
     } else if name.eq_ignore_ascii_case(b"CONFIG") {
         eviction::valid_arity(command).unwrap_or(false)
+    } else if name.eq_ignore_ascii_case(b"PUBSUB")
+        && command
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"HELP"))
+    {
+        pubsub::valid_arity(command).unwrap_or(false)
     } else if name.eq_ignore_ascii_case(b"XGROUP") || name.eq_ignore_ascii_case(b"XINFO") {
         stream_groups::valid_arity(command).unwrap_or(false)
     } else if name.eq_ignore_ascii_case(b"ACL") {
@@ -1942,7 +1948,11 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
         Ok(())
     } else {
         let help = connection::client_subcommand_name(command)
-            .or_else(|| stream_groups::help_name(command));
+            .or_else(|| stream_groups::help_name(command))
+            .or_else(|| {
+                command_table::stats_name(command)
+                    .filter(|n| matches!(*n, "pubsub|help" | "config|help"))
+            });
         let lower = help.map_or_else(
             || String::from_utf8_lossy(name).to_ascii_lowercase(),
             str::to_owned,

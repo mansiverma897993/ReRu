@@ -278,16 +278,6 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
     Some(execute_inner(command, store).unwrap_or_else(|error| error))
 }
 
-fn help(lines: &[&str]) -> Vec<u8> {
-    let mut reply = format!("*{}\r\n", lines.len());
-    for line in lines {
-        reply.push('+');
-        reply.push_str(line);
-        reply.push_str("\r\n");
-    }
-    reply.into_bytes()
-}
-
 const XGROUP_HELP: &[&str] = &[
     "XGROUP HELP",
     "XGROUP CREATE <key> <group> <id|$> [MKSTREAM] [ENTRIESREAD <n>]",
@@ -306,8 +296,8 @@ const XINFO_HELP: &[&str] = &[
 
 fn execute_inner(c: &[Vec<u8>], store: &Store) -> Result<Vec<u8>> {
     match help_name(c) {
-        Some("xgroup|help") => return Ok(help(XGROUP_HELP)),
-        Some(_) => return Ok(help(XINFO_HELP)),
+        Some("xgroup|help") => return Ok(protocol::help(XGROUP_HELP)),
+        Some(_) => return Ok(protocol::help(XINFO_HELP)),
         None => {}
     }
     match c[0].to_ascii_uppercase().as_slice() {

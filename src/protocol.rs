@@ -199,6 +199,17 @@ pub fn array(values: &[Vec<u8>]) -> Vec<u8> {
     response
 }
 
+/// Encode trusted command help lines as a RESP array of simple strings.
+pub fn help(lines: &[&str]) -> Vec<u8> {
+    let mut reply = format!("*{}\r\n", lines.len());
+    for line in lines {
+        reply.push('+');
+        reply.push_str(line);
+        reply.push_str("\r\n");
+    }
+    reply.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

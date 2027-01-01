@@ -34,6 +34,10 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   keyword arguments with comments and quoted values. Command-line flags
   override file settings; unknown keywords and invalid values report their
   configuration line without printing values.
+- Added `CLUSTER COUNTKEYSINSLOT` and `CLUSTER GETKEYSINSLOT`, so an operator can
+  list a slot's keys in batches during manual resharding. Expired keys are not
+  reported, and an importing node includes keys written to it with `ASKING`.
+- `CONFIG HELP` and `PUBSUB HELP` list supported subcommands and their syntax.
 - Added `REPLICAOF NO ONE` and `REPLICAOF host port` to promote, demote and
   retarget a running server. Demotion releases blocked writers with `READONLY`
   and closes downstream replica links.
