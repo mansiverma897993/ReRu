@@ -30,6 +30,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `DIGEST key` backed by an in-house XXH3-64 implementation (`src/xxh3.rs`),
+  returning a 16-character lowercase hex bulk string for string values, nil for
+  missing or expired keys, and `WRONGTYPE` for non-string keys.
 - Added `CLUSTER COUNTKEYSINSLOT` and `CLUSTER GETKEYSINSLOT`, so an operator can
   list a slot's keys in batches during manual resharding. Expired keys are not
   reported, and an importing node includes keys written to it with `ASKING`.

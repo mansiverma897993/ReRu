@@ -33,6 +33,7 @@ mod stream_groups;
 mod streams;
 mod vector_sets;
 mod waiters;
+mod xxh3;
 
 use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};

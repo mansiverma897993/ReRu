@@ -68,6 +68,7 @@ const COMMANDS: &[&str] = &[
     "decr",
     "decrby",
     "del",
+    "digest",
     "discard",
     "dbsize",
     "dump",
@@ -312,8 +313,8 @@ fn metadata(name: &str) -> Metadata {
         "migrate" => -6,
         "command|count" | "client|help" | "client|getname" | "client|id" | "client|info"
         | "echo" | "select" | "latency|latest" | "get" | "getdel" | "incr" | "decr" | "strlen"
-        | "hgetall" | "hlen" | "hkeys" | "hvals" | "scard" | "smembers" | "type" | "ttl"
-        | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
+        | "digest" | "hgetall" | "hlen" | "hkeys" | "hvals" | "scard" | "smembers" | "type"
+        | "ttl" | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
         | "keys" => 2,
         "vcard" | "vdim" => 2,
         "vrem" | "vgetattr" => 3,
