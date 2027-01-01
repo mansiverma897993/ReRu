@@ -32,7 +32,10 @@ const MAX_PENDING_INPUT: usize = 1024 * 1024;
 const MAX_DRAIN_TIME: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
-pub struct Registry(Mutex<HashMap<u64, Arc<LiveClient>>>);
+pub struct Registry {
+    clients: Mutex<HashMap<u64, Arc<LiveClient>>>,
+    timeout: AtomicU64,
+}
 
 struct LiveClient {
     id: u64,
@@ -54,6 +57,14 @@ struct Activity {
     last_activity: Instant,
     queued: Option<usize>,
     replica: bool,
+    subscribed: bool,
+    command_active: bool,
+}
+
+impl LiveClient {
+    fn record_input(&self) {
+        self.activity.lock().unwrap().last_activity = Instant::now();
+    }
 }
 
 pub struct ClientSnapshot {
@@ -76,12 +87,44 @@ pub struct Registration<'a> {
 
 impl Registry {
     pub fn blocked_count(&self) -> usize {
-        self.0
+        self.clients
             .lock()
             .unwrap()
             .values()
             .filter(|client| client.blocked.load(Ordering::Acquire))
             .count()
+    }
+
+    pub fn timeout(&self) -> u64 {
+        self.timeout.load(Ordering::Relaxed)
+    }
+
+    pub fn set_timeout(&self, timeout: u64) {
+        self.timeout.store(timeout, Ordering::Relaxed);
+    }
+
+    pub fn close_idle(&self) {
+        let timeout = self.timeout();
+        if timeout == 0 {
+            return;
+        }
+        let timeout = Duration::from_secs(timeout);
+        let clients: Vec<_> = self.clients.lock().unwrap().values().cloned().collect();
+        let now = Instant::now();
+        for client in clients {
+            let activity = client.activity.lock().unwrap();
+            if activity.replica
+                || activity.subscribed
+                || activity.command_active
+                || client.blocked.load(Ordering::Acquire)
+                || now.saturating_duration_since(activity.last_activity) < timeout
+                || client.killed.swap(true, Ordering::Relaxed)
+            {
+                continue;
+            }
+            drop(activity);
+            let _ = client.socket.shutdown(Shutdown::Both);
+        }
     }
 
     pub fn register(
@@ -108,9 +151,11 @@ impl Registry {
                 last_activity: now,
                 queued: None,
                 replica: false,
+                subscribed: false,
+                command_active: false,
             }),
         });
-        self.0.lock().unwrap().insert(id, Arc::clone(&client));
+        self.clients.lock().unwrap().insert(id, Arc::clone(&client));
         Ok(Registration {
             registry: self,
             id,
@@ -120,7 +165,7 @@ impl Registry {
 
     pub fn snapshots(&self, ids: Option<&[u64]>) -> Vec<ClientSnapshot> {
         let mut clients: Vec<_> = {
-            let clients = self.0.lock().unwrap();
+            let clients = self.clients.lock().unwrap();
             match ids {
                 Some(ids) => ids
                     .iter()
@@ -162,7 +207,7 @@ impl Registry {
         addr: Option<&[u8]>,
         skip_me: bool,
     ) -> Vec<u64> {
-        let clients = self.0.lock().unwrap();
+        let clients = self.clients.lock().unwrap();
         let mut killed = Vec::new();
         for (&target, client) in clients.iter() {
             if (skip_me && target == caller)
@@ -182,10 +227,20 @@ impl Registry {
         killed
     }
 
+    /// Closes every downstream replica link.
+    pub fn kill_replicas(&self) {
+        for client in self.clients.lock().unwrap().values() {
+            if client.activity.lock().unwrap().replica {
+                client.killed.store(true, Ordering::Relaxed);
+                let _ = client.socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
     /// Marks a waiting client for release. Returns false unless the client is
     /// currently blocked, so the caller can report an accurate count.
     pub fn unblock(&self, id: u64, mode: UnblockMode) -> bool {
-        let clients = self.0.lock().unwrap();
+        let clients = self.clients.lock().unwrap();
         let Some(client) = clients.get(&id) else {
             return false;
         };
@@ -202,10 +257,12 @@ impl Registration<'_> {
         self.client.killed.load(Ordering::Relaxed)
     }
 
-    pub fn record_command(&self, name: &'static str) {
+    pub fn record_command(&self, name: &'static str) -> CommandActivity<'_> {
         let mut activity = self.client.activity.lock().unwrap();
         activity.last_command = name;
         activity.last_activity = Instant::now();
+        activity.command_active = true;
+        CommandActivity(&self.client)
     }
 
     pub fn set_queued(&self, count: Option<usize>) {
@@ -214,6 +271,10 @@ impl Registration<'_> {
 
     pub fn mark_replica(&self) {
         self.client.activity.lock().unwrap().replica = true;
+    }
+
+    pub fn set_subscribed(&self, subscribed: bool) {
+        self.client.activity.lock().unwrap().subscribed = subscribed;
     }
 
     pub fn name(&self) -> String {
@@ -241,7 +302,17 @@ impl Registration<'_> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.registry.0.lock().unwrap().remove(&self.id);
+        self.registry.clients.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub struct CommandActivity<'a>(&'a LiveClient);
+
+impl Drop for CommandActivity<'_> {
+    fn drop(&mut self) {
+        let mut activity = self.0.activity.lock().unwrap();
+        activity.last_activity = Instant::now();
+        activity.command_active = false;
     }
 }
 
@@ -257,10 +328,17 @@ impl Read for SocketReader<'_> {
                     if pending.is_empty() {
                         *pending = VecDeque::new();
                     }
+                    if count > 0 {
+                        self.0.record_input();
+                    }
                     return Ok(count);
                 }
             }
             match (&self.0.socket).read(buf) {
+                Ok(count) if count > 0 => {
+                    self.0.record_input();
+                    return Ok(count);
+                }
                 // Retry inside Read so a timeout in the middle of a RESP
                 // frame preserves parser progress and the bytes already read.
                 Err(error)

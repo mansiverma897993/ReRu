@@ -725,3 +725,63 @@ fn a_large_subscription_batch_survives_a_pause() {
         integer(1)
     );
 }
+
+#[test]
+fn config_and_pubsub_help_are_keyless_and_read_only() {
+    let primary = Server::start();
+    let replica = Server::start_with(&["--replicaof", "127.0.0.1", &primary.port.to_string()]);
+    let mut c = Client::new(&replica);
+    for (parent, lines) in [
+        (
+            "config",
+            &[
+                "CONFIG HELP",
+                "CONFIG GET <pattern> [pattern ...]",
+                "CONFIG SET <name> <value> [name value ...]",
+                "CONFIG RESETSTAT",
+            ],
+        ),
+        (
+            "pubsub",
+            &[
+                "PUBSUB HELP",
+                "PUBSUB CHANNELS [pattern]",
+                "PUBSUB NUMPAT",
+                "PUBSUB NUMSUB [channel ...]",
+            ],
+        ),
+    ] {
+        let name = format!("{parent}|help");
+        let expected = array(
+            lines
+                .iter()
+                .map(|line| Reply::Simple(line.as_bytes().to_vec()))
+                .collect(),
+        );
+        let cmd = [parent.as_bytes(), b"Help"];
+        assert_eq!(c.call(&cmd), expected);
+        let Reply::Array(Some(entries)) = c.call(&[b"COMMAND", b"INFO", name.as_bytes()]) else {
+            panic!("expected metadata for {name}");
+        };
+        let [Reply::Array(Some(meta))] = entries.as_slice() else {
+            panic!("missing metadata for {name}");
+        };
+        assert_eq!(meta[0], bulk(name.as_bytes()));
+        assert_eq!(meta[1], integer(2));
+        assert_eq!(meta[3..6], [integer(0), integer(0), integer(0)]);
+        assert_eq!(c.call(&[b"MULTI"]), ok());
+        assert_eq!(c.call(&cmd), queued());
+        assert_eq!(c.call(&[b"EXEC"]), array(vec![expected]));
+        let extra = [parent.as_bytes(), b"HELP", b"extra"];
+        let err = Reply::Error(
+            format!("ERR wrong number of arguments for '{name}' command").into_bytes(),
+        );
+        assert_eq!(c.call(&extra), err);
+        assert_eq!(c.call(&[b"MULTI"]), ok());
+        assert_eq!(c.call(&extra), err);
+        assert_eq!(
+            c.call(&[b"EXEC"]),
+            Reply::Error(b"EXECABORT Transaction discarded because of previous errors.".to_vec())
+        );
+    }
+}

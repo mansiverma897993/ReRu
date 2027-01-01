@@ -113,6 +113,15 @@ impl Dataset {
         scan.keys.clear();
     }
 
+    /// Take out every key and value, leaving an empty dataset. New keys carry on
+    /// from the same SCAN position, as they do after `clear`.
+    pub fn detach(&mut self) -> Self {
+        let next = self.scan.next;
+        let detached = std::mem::take(self);
+        Arc::make_mut(&mut self.scan).next = next;
+        detached
+    }
+
     pub fn snapshot(&self) -> HashMap<Vec<u8>, Entry> {
         self.entries.clone()
     }

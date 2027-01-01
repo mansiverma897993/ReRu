@@ -5,7 +5,7 @@ mod client;
 #[allow(dead_code)]
 mod common;
 
-use client::{integer, ok, queued, Client, Reply};
+use client::{array, integer, ok, queued, Client, Reply};
 use common::Server;
 use std::collections::BTreeMap;
 
@@ -84,6 +84,79 @@ fn error_starts_with(reply: Reply, prefix: &[u8]) {
         matches!(&reply, Reply::Error(message) if message.starts_with(prefix)),
         "{reply:?}"
     );
+}
+
+/// The bounds that `LATENCY HISTOGRAM` uses in Redis 8.10.2, in microseconds.
+const BOUNDS: [i64; 21] = [
+    1, 2, 4, 8, 16, 33, 66, 132, 264, 528, 1056, 2113, 4227, 8454, 16908, 33816, 67633, 135266,
+    270532, 541065, 1073741,
+];
+
+fn histogram(client: &mut Client, names: &[&[u8]]) -> Vec<String> {
+    let mut command = vec![b"LATENCY".as_slice(), b"HISTOGRAM"];
+    command.extend_from_slice(names);
+    histogram_calls(&client.call(&command))
+}
+
+/// `name=calls` for each entry of a `LATENCY HISTOGRAM` reply. The times differ
+/// on every run, so check only what always holds: known bounds in rising order,
+/// and counts that rise with them and end at `calls`.
+fn histogram_calls(reply: &Reply) -> Vec<String> {
+    let Reply::Array(Some(entries)) = reply else {
+        panic!("expected histograms, got {reply:?}");
+    };
+    entries
+        .chunks(2)
+        .map(|entry| {
+            let [Reply::Bulk(Some(name)), Reply::Array(Some(fields))] = entry else {
+                panic!("expected a name and its fields, got {entry:?}");
+            };
+            let [first, Reply::Integer(calls), second, Reply::Array(Some(counts))] =
+                fields.as_slice()
+            else {
+                panic!("expected calls and a histogram, got {fields:?}");
+            };
+            assert_eq!(first, &Reply::Bulk(Some(b"calls".to_vec())));
+            assert_eq!(second, &Reply::Bulk(Some(b"histogram_usec".to_vec())));
+            let mut last = (0, 0);
+            for pair in counts.chunks(2) {
+                let [Reply::Integer(bound), Reply::Integer(count)] = pair else {
+                    panic!("expected a bound and a count, got {pair:?}");
+                };
+                assert!(BOUNDS.contains(bound), "{entry:?}");
+                assert!(*bound > last.0 && *count > last.1, "{entry:?}");
+                last = (*bound, *count);
+            }
+            assert_eq!(last.1, *calls, "{entry:?}");
+            format!("{}={calls}", String::from_utf8_lossy(name))
+        })
+        .collect()
+}
+
+/// The commands in `INFO latencystats`, with every line checked.
+fn percentile_rows(report: &str) -> Vec<String> {
+    report
+        .lines()
+        .filter_map(|line| line.strip_prefix("latency_percentiles_usec_"))
+        .map(|line| {
+            let (name, fields) = line.split_once(':').unwrap();
+            let fields: Vec<_> = fields
+                .split(',')
+                .map(|field| field.split_once('=').unwrap())
+                .collect();
+            let names: Vec<_> = fields.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, ["p50", "p99", "p99.9"]);
+            let values: Vec<f64> = fields
+                .iter()
+                .map(|(_, value)| {
+                    assert_eq!(value.split_once('.').unwrap().1.len(), 3, "{line}");
+                    value.parse().unwrap()
+                })
+                .collect();
+            assert!(values[0] > 0.0 && values.is_sorted(), "{line}");
+            name.to_owned()
+        })
+        .collect()
 }
 
 #[test]
@@ -371,6 +444,44 @@ fn counters_match_redis_reference() {
         redis.call(command);
     }
     assert_eq!(counts(&mut ours), counts(&mut redis));
+
+    for names in [
+        &[b"set".as_slice(), b"GET", b"nope", b"", b"hget", b"get"][..],
+        &[b"lpush", b"mset", b"multi", b"watch", b"exec", b"discard"],
+        &[
+            b"client",
+            b"CLIENT|ID",
+            b"client|",
+            b"client|id|x",
+            b"Pubsub",
+        ],
+        &[b"config", b"config|get", b"acl", b"get|"],
+        &[b"nope"],
+    ] {
+        // Redis lists the subcommands of a command in hash order, and that is a
+        // new one every time it starts.
+        let sorted = |mut rows: Vec<String>| {
+            rows.sort();
+            rows
+        };
+        let found = sorted(histogram(&mut ours, names));
+        assert_eq!(found, sorted(histogram(&mut redis, names)), "{names:?}");
+    }
+    // Redis lists all commands in hash order, and only Redis times BLPOP
+    // outside MULTI.
+    let comparable = |mut rows: Vec<String>| {
+        rows.retain(|row| !row.starts_with("blpop"));
+        rows.sort();
+        rows
+    };
+    assert_eq!(
+        histogram(&mut ours, &[]),
+        comparable(histogram(&mut redis, &[]))
+    );
+    assert_eq!(
+        percentile_rows(&info(&mut ours, &[b"latencystats"])),
+        comparable(percentile_rows(&info(&mut redis, &[b"latencystats"])))
+    );
 }
 
 #[test]
@@ -389,4 +500,168 @@ fn exec_time_includes_the_commands_it_runs() {
     let usec = |name: &str| rows[name]["usec"].parse::<u64>().unwrap();
     assert!(usec("sadd") > 0);
     assert!(usec("exec") >= usec("sadd"));
+}
+
+#[test]
+fn histogram_lists_commands_that_ran_by_name() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(client.call(&[b"LATENCY", b"HISTOGRAM"]), array(vec![]));
+
+    client.call(&[b"SET", b"k", b"v"]);
+    client.call(&[b"GET", b"k"]);
+    client.call(&[b"gEt", b"missing"]);
+    // A failed call ran, so it counts. A refused one did not.
+    error_starts_with(client.call(&[b"LPUSH", b"k", b"x"]), b"WRONGTYPE");
+    error_starts_with(client.call(&[b"GET"]), b"ERR wrong number");
+    error_starts_with(client.call(&[b"INCR"]), b"ERR wrong number");
+    assert_eq!(
+        histogram(&mut client, &[]),
+        ["get=2", "latency|histogram=1", "lpush=1", "set=1"]
+    );
+}
+
+#[test]
+fn histogram_takes_names_in_any_case_and_keeps_their_order() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    client.call(&[b"SET", b"k", b"v"]);
+    client.call(&[b"GET", b"k"]);
+    // Unknown names and commands without calls are left out.
+    assert_eq!(
+        histogram(
+            &mut client,
+            &[b"SET", b"nope", b"get", b"", b"incr", b"\xff", b"Get"]
+        ),
+        ["set=1", "get=1", "get=1"]
+    );
+    assert_eq!(
+        client.call(&[b"LATENCY", b"HISTOGRAM", b"nope", b"incr"]),
+        array(vec![])
+    );
+}
+
+#[test]
+fn histogram_of_a_container_gives_its_subcommands() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    client.call(&[b"CLIENT", b"ID"]);
+    client.call(&[b"CLIENT", b"ID"]);
+    client.call(&[b"CLIENT", b"GETNAME"]);
+    error_starts_with(client.call(&[b"CLIENT"]), b"ERR wrong number");
+    assert_eq!(
+        histogram(&mut client, &[b"Client"]),
+        ["client|getname=1", "client|id=2"]
+    );
+    assert_eq!(
+        histogram(&mut client, &[b"CLIENT|ID", b"client|info"]),
+        ["client|id=2"]
+    );
+    let partial = [b"client|".as_slice(), b"client|nope", b"client|id|x"];
+    assert!(histogram(&mut client, &partial).is_empty());
+
+    // COMMAND also runs without a subcommand.
+    client.call(&[b"COMMAND"]);
+    client.call(&[b"COMMAND", b"COUNT"]);
+    assert_eq!(
+        histogram(&mut client, &[b"command"]),
+        ["command=1", "command|count=1"]
+    );
+}
+
+#[test]
+fn queued_commands_enter_the_histogram_when_they_execute() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(client.call(&[b"GET", b"k"]), queued());
+    assert_eq!(client.call(&[b"DISCARD"]), ok());
+    assert_eq!(
+        histogram(&mut client, &[b"get", b"multi", b"discard"]),
+        ["multi=1", "discard=1"]
+    );
+
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(client.call(&[b"GET", b"k"]), queued());
+    // Nothing waits inside MULTI, so BLPOP has a time of its own there.
+    assert_eq!(client.call(&[b"BLPOP", b"empty", b"1"]), queued());
+    let command = [b"LATENCY".as_slice(), b"HISTOGRAM", b"get", b"blpop"];
+    assert_eq!(client.call(&command), queued());
+    let Reply::Array(Some(replies)) = client.call(&[b"EXEC"]) else {
+        panic!("expected the replies of the transaction");
+    };
+    assert_eq!(replies[..2], [Reply::Bulk(None), Reply::Array(None)]);
+    assert_eq!(histogram_calls(&replies[2]), ["get=1", "blpop=1"]);
+    assert_eq!(histogram(&mut client, &[b"exec"]), ["exec=1"]);
+}
+
+#[test]
+fn commands_that_can_block_have_no_histogram_outside_multi() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    client.call(&[b"BLPOP", b"empty", b"0.02"]);
+    client.call(&[b"XREAD", b"BLOCK", b"20", b"STREAMS", b"s", b"0"]);
+    client.call(&[b"XREAD", b"STREAMS", b"s", b"0"]);
+    assert_eq!(
+        counts(&mut client),
+        expected(&[("blpop", (1, 0, 0)), ("xread", (2, 0, 0))])
+    );
+    // Only the XREAD without BLOCK has a time.
+    assert_eq!(histogram(&mut client, &[b"blpop", b"xread"]), ["xread=1"]);
+    assert_eq!(
+        percentile_rows(&info(&mut client, &[b"latencystats"])),
+        ["info", "latency|histogram", "xread"]
+    );
+}
+
+#[test]
+fn resetstat_clears_the_histograms_then_counts_itself() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    client.call(&[b"SET", b"k", b"v"]);
+    client.call(&[b"GET", b"k"]);
+    reset(&mut client);
+    assert_eq!(histogram(&mut client, &[]), ["config|resetstat=1"]);
+    client.call(&[b"GET", b"k"]);
+    assert_eq!(histogram(&mut client, &[b"get", b"set"]), ["get=1"]);
+    assert_eq!(
+        percentile_rows(&info(&mut client, &[b"latencystats"])),
+        ["config|resetstat", "get", "latency|histogram"]
+    );
+}
+
+#[test]
+fn latencystats_is_opt_in_and_follows_commandstats() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(info(&mut client, &[b"latencystats"]), "# Latencystats\r\n");
+    client.call(&[b"SET", b"k", b"v"]);
+    for sections in [
+        vec![],
+        vec![b"default".as_slice()],
+        vec![b"stats", b"commandstats"],
+    ] {
+        assert!(!info(&mut client, &sections).contains("# Latencystats"));
+    }
+    for sections in [
+        vec![b"LatencyStats".as_slice()],
+        vec![b"all"],
+        vec![b"everything"],
+    ] {
+        let report = info(&mut client, &sections);
+        assert_eq!(report.matches("# Latencystats\r\n").count(), 1);
+        assert_eq!(percentile_rows(&report), ["info", "set"]);
+    }
+    let report = info(
+        &mut client,
+        &[b"keyspace", b"latencystats", b"commandstats"],
+    );
+    let layout: Vec<_> = report
+        .lines()
+        .filter(|line| line.is_empty() || line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        layout,
+        ["# Commandstats", "", "# Latencystats", "", "# Keyspace"]
+    );
 }

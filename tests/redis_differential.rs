@@ -1155,6 +1155,225 @@ fn lcs_matches_redis_8() {
 }
 
 #[test]
+fn sort_matches_redis_8() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    let client::Reply::Array(Some(entries)) =
+        ours.call(&[b"COMMAND", b"INFO", b"SORT", b"SORT_RO"])
+    else {
+        panic!("invalid ReRu COMMAND INFO reply")
+    };
+    for entry in &entries {
+        compare_command_metadata(entry, &mut redis);
+    }
+
+    let (list, words, set, zset, string, out) = (
+        b"reru-diff:sort:list".as_slice(),
+        b"reru-diff:sort:words".as_slice(),
+        b"reru-diff:sort:set".as_slice(),
+        b"reru-diff:sort:zset".as_slice(),
+        b"reru-diff:sort:string".as_slice(),
+        b"reru-diff:sort:out".as_slice(),
+    );
+    let reset = &[b"DEL".as_slice(), list, words, set, zset, string, out];
+    redis.call(reset);
+    for command in [
+        &[
+            b"RPUSH".as_slice(),
+            list,
+            b"10",
+            b"1.0",
+            b"-inf",
+            b"01",
+            b"0x10",
+            b"-0",
+            b"1",
+            b"1e1",
+            b"0",
+            b"Infinity",
+            b"1",
+        ] as &[&[u8]],
+        &[
+            b"RPUSH",
+            words,
+            b"b\0",
+            b"a\0b",
+            b"B",
+            b"a\0a",
+            b"",
+            b"\xc3\xa9",
+            b"a",
+            b"\xff",
+        ],
+        &[b"SADD", set, b"3", b"+1", b"1", b"01", b"20", b"-7.5"],
+        &[
+            b"ZADD", zset, b"3", b"1", b"2", b"1.0", b"1", b"20", b"0", b"3",
+        ],
+        &[b"SET", string, b"x"],
+    ] {
+        compare(&mut ours, &mut redis, command);
+    }
+
+    let options: &[&[&[u8]]] = &[
+        &[],
+        &[b"DESC"],
+        &[b"ALPHA"],
+        &[b"alpha", b"desc"],
+        &[b"DESC", b"ASC"],
+        &[b"LIMIT", b"0", b"3"],
+        &[b"LIMIT", b"2", b"4", b"DESC"],
+        &[b"ALPHA", b"LIMIT", b"2", b"3"],
+        &[b"ALPHA", b"DESC", b"LIMIT", b"1", b"-1"],
+        &[b"LIMIT", b"-2", b"3"],
+        &[b"LIMIT", b"0", b"0"],
+        &[b"LIMIT", b"99", b"1"],
+        &[b"LIMIT", b"0", b"1", b"LIMIT", b"1", b"2"],
+        &[b"ALPHA\0x"],
+        &[b"NOPE"],
+        &[b"LIMIT"],
+        &[b"LIMIT", b"0"],
+        &[b"LIMIT", b"x", b"1", b"NOPE"],
+        &[b"LIMIT", b"0", b"+1"],
+        &[b"STORE"],
+    ];
+    for key in [
+        list,
+        words,
+        set,
+        zset,
+        string,
+        b"reru-diff:sort:missing".as_slice(),
+    ] {
+        for options in options {
+            for name in [b"SORT".as_slice(), b"SORT_RO"] {
+                let mut command = vec![name, key];
+                command.extend(*options);
+                compare(&mut ours, &mut redis, &command);
+                command.extend([b"STORE".as_slice(), out]);
+                compare(&mut ours, &mut redis, &command);
+                compare(&mut ours, &mut redis, &[b"LRANGE", out, b"0", b"-1"]);
+            }
+        }
+    }
+    for name in [b"SORT".as_slice(), b"SORT_RO"] {
+        compare(&mut ours, &mut redis, &[name]);
+        compare(&mut ours, &mut redis, &[name, list, b"BY"]);
+        compare(&mut ours, &mut redis, &[name, list, b"GET"]);
+    }
+    redis.call(reset);
+}
+
+#[test]
+fn sort_by_and_get_match_redis_8() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    // With this many commands, one can take longer on a busy machine.
+    let patience = std::time::Duration::from_secs(30);
+    let mut ours = Client::on_port_with_read_timeout(server.port, patience);
+    let mut redis = Client::on_port_with_read_timeout(port.parse().unwrap(), patience);
+    // Commands are written as one line, with `~` for the prefix of every key.
+    let words = |line: &str| -> Vec<Vec<u8>> {
+        let words = line.split(' ');
+        words
+            .map(|word| word.replace('~', "reru-diff:sort-by:").into_bytes())
+            .collect()
+    };
+    let reset = "DEL ~list ~set ~zset ~string ~out ~w_10 ~w_1.0 ~w_3 ~w_01 ~w_-7 ~w_-7-> \
+                 ~s_10 ~s_1.0 ~s_3 ~s_01 ~s_-7 ~s_1 ~h_10 ~h_1.0 ~h_3 ~h_-7 ~x_10 ~w";
+    redis.call_many(&words(reset));
+    let mut both = |line: &str| compare_owned(&mut ours, &mut redis, &words(line));
+    for line in [
+        "RPUSH ~list 10 1.0 3 01 3 -7 1",
+        "SADD ~set 10 1.0 3 01 -7 1",
+        "ZADD ~zset 5 10 4 1.0 4 3 2 01 1 -7 0 1",
+        "SET ~string x",
+        // Numbers with a tie, and none for 1. Then strings that all differ.
+        "MSET ~w_10 2 ~w_1.0 2 ~w_3 -1.5 ~w_01 0x10 ~w_-7 inf ~w_-7-> arrow",
+        "MSET ~s_10 b ~s_1.0 a ~s_3 10 ~s_01 B ~s_-7 9 ~s_1 aa",
+        "HSET ~h_10 f 1 g->g x",
+        "HSET ~h_1.0 f 3",
+        "HSET ~h_3 f 2 g y",
+        "HSET ~h_-7 g z",
+        "MSET ~x_10 abc ~w never",
+    ] {
+        both(line);
+    }
+
+    let everywhere = [
+        "BY ~w_*",
+        "BY ~w_* DESC",
+        "BY ~w_* LIMIT 1 3",
+        "DESC LIMIT 2 9 BY ~w_*",
+        "BY ~w_* LIMIT 0 0",
+        "BY ~none_*",
+        "BY ~none_* DESC LIMIT 1 2",
+        "BY ~h_*->f",
+        "BY ~h_*->f DESC GET ~h_*->g GET # GET ~w_*",
+        "BY ~s_* ALPHA",
+        "BY ~s_* ALPHA DESC LIMIT 1 3 GET ~s_*",
+        "GET #",
+        "GET # GET # LIMIT 0 2",
+        "GET ~w_* LIMIT 1 4",
+        "GET ~h_*->g->g GET ~w_*-> GET ~h_* GET ~w_*->f",
+        "GET ~w GET ~h_10->f GET #x LIMIT 0 1",
+        // A weight that is no number.
+        "BY ~x_*",
+        "BY ~x_* LIMIT 0 0",
+        "BY ~s_* GET #",
+        "BY ~x_* BY ~w_*",
+        // Errors.
+        "BY",
+        "GET",
+        "BY ~w_* NOPE",
+        "NOPE BY ~w_*",
+    ];
+    let unsorted = [
+        "BY nosort",
+        "BY nosort DESC",
+        "BY nosort LIMIT 1 3",
+        "BY nosort DESC LIMIT -1 2 GET # GET ~w_*",
+        "BY nosort->f BY ~x_*",
+        "BY ~x_* BY # ALPHA",
+    ];
+    // Equal strings keep the order of a list, unless LIMIT leaves some out.
+    let ties = [
+        "BY ~none_* ALPHA",
+        "BY ~w_* ALPHA DESC",
+        "BY ~w_* ALPHA LIMIT 0 99",
+    ];
+    for key in ["~list", "~set", "~zset", "~string", "~missing"] {
+        let mut check = |options: &str, returned: bool| {
+            for name in ["SORT", "SORT_RO"] {
+                if returned {
+                    both(&format!("{name} {key} {options}"));
+                }
+                both(&format!("{name} {key} {options} STORE ~out"));
+                both("LRANGE ~out 0 -1");
+            }
+        };
+        for options in everywhere {
+            check(options, true);
+        }
+        // Redis returns an unsorted set in the order of its table.
+        for options in unsorted {
+            check(options, key != "~set");
+        }
+        if key == "~list" {
+            for options in ties {
+                check(options, true);
+            }
+        }
+    }
+    both(reset);
+}
+
+#[test]
 fn info_keyspace_row_shape_matches_redis_8_10() {
     let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
         return;
@@ -1201,4 +1420,34 @@ fn info_keyspace_row_shape_matches_redis_8_10() {
 
     redis.call(&[b"DEL", key]);
     ours.call(&[b"DEL", key]);
+}
+
+// Only requests that leave a primary a primary: the reference must stay clean
+// for the other tests that share it.
+#[test]
+fn replicaof_replies_on_a_primary_match_redis_8() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = common::Server::start();
+    let mut ours = Client::new(&server);
+    let mut redis = Client::on_port(port.parse().unwrap());
+    for command in [
+        &[b"REPLICAOF".as_slice(), b"NO", b"ONE"][..],
+        &[b"replicaof", b"no", b"one"],
+        &[b"REPLICAOF"],
+        &[b"REPLICAOF", b"NO"],
+        &[b"REPLICAOF", b"a", b"1", b"b"],
+        &[b"REPLICAOF", b"127.0.0.1", b"abc"],
+        &[b"REPLICAOF", b"127.0.0.1", b"-1"],
+        &[b"REPLICAOF", b"127.0.0.1", b"65536"],
+        &[b"REPLICAOF", b"127.0.0.1", b"+1"],
+        &[b"REPLICAOF", b"127.0.0.1", b"01"],
+        &[b"REPLICAOF", b"NO", b"TWO"],
+        &[b"MULTI"],
+        &[b"REPLICAOF", b"NO", b"ONE"],
+        &[b"EXEC"],
+    ] {
+        compare(&mut ours, &mut redis, command);
+    }
 }

@@ -49,7 +49,7 @@ fn parse(name: &[u8]) -> Option<Command> {
 pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     parse(&command[0]).map(|kind| match kind {
         Command::Add => command.len() >= 5,
-        Command::Position | Command::Hash => command.len() >= 3,
+        Command::Position | Command::Hash => command.len() >= 2,
         Command::Distance => command.len() == 4 || command.len() == 5,
         Command::Search => command.len() >= 7,
         Command::SearchStore => command.len() >= 8,

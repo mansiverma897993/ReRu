@@ -687,6 +687,7 @@ fn consumer_group_sequences_match_reference_redis() {
         vec![b"XGROUP", b"DELCONSUMER", key, b"g", b"explicit"],
         vec![b"XACK", key, b"g", b"2-0"],
         vec![b"XGROUP", b"DESTROY", key, b"g"],
+        vec![b"XGROUP", b"DESTROY", key, b"g"],
         vec![
             b"XADD",
             key,
@@ -705,6 +706,10 @@ fn consumer_group_sequences_match_reference_redis() {
         vec![b"XSETID", key, b"1-0"],
         vec![b"DEL", key],
         vec![b"XADD", key, b"NOMKSTREAM", b"*", b"f", b"v"],
+        vec![b"XGROUP", b"DESTROY", key, b"g"],
+        vec![b"SET", key, b"string"],
+        vec![b"XGROUP", b"DESTROY", key, b"g"],
+        vec![b"DEL", key],
     ];
     for command in commands {
         assert_eq!(ours.call(&command), redis.call(&command), "{command:?}");
@@ -1858,4 +1863,37 @@ fn stream_help_works_on_a_read_only_replica() {
     for parent in [b"XGROUP".as_slice(), b"XINFO"] {
         assert!(matches!(c.call(&[parent, b"HELP"]), Reply::Array(Some(_))));
     }
+}
+
+#[test]
+fn xgroup_destroy_requires_existing_stream_key() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+
+    assert_eq!(
+        c.call(&[b"XGROUP", b"DESTROY", b"nokey", b"g"]),
+        Reply::Error(
+            b"ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."
+                .to_vec()
+        )
+    );
+    assert_eq!(c.call(&[b"EXISTS", b"nokey"]), integer(0));
+
+    assert_eq!(
+        c.call(&[b"XGROUP", b"CREATE", b"s", b"g", b"0", b"MKSTREAM"]),
+        ok()
+    );
+    assert_eq!(
+        c.call(&[b"XGROUP", b"DESTROY", b"s", b"missing"]),
+        integer(0)
+    );
+    assert_eq!(c.call(&[b"XGROUP", b"DESTROY", b"s", b"g"]), integer(1));
+    assert_eq!(c.call(&[b"XGROUP", b"DESTROY", b"s", b"g"]), integer(0));
+    assert_eq!(c.call(&[b"EXISTS", b"s"]), integer(1));
+
+    assert_eq!(c.call(&[b"SET", b"str", b"v"]), ok());
+    assert_eq!(
+        c.call(&[b"XGROUP", b"DESTROY", b"str", b"g"]),
+        Reply::Error(b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec())
+    );
 }

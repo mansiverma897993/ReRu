@@ -8,6 +8,10 @@ mod common;
 use client::{array, integer, ok, queued, Client, Reply};
 use common::Server;
 
+fn bulk(value: &[u8]) -> Reply {
+    Reply::Bulk(Some(value.to_vec()))
+}
+
 #[test]
 fn flush_clears_all_types_and_invalidates_watches() {
     let server = Server::start();
@@ -54,4 +58,63 @@ fn flush_executes_in_transactions_and_survives_aof_restart() {
         assert_eq!(c.call(&[b"GET", b"old"]), Reply::Bulk(None));
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn every_flush_mode_keeps_keys_written_afterwards() {
+    let path = common::temp_path("reru-flush-modes", ".aof");
+    let filename = path.to_str().unwrap();
+    let modes: [&[&[u8]]; 6] = [
+        &[b"FLUSHDB"],
+        &[b"FLUSHDB", b"SYNC"],
+        &[b"FLUSHDB", b"ASYNC"],
+        &[b"FLUSHALL"],
+        &[b"FLUSHALL", b"SYNC"],
+        &[b"FLUSHALL", b"async"],
+    ];
+    for flush in modes {
+        {
+            let server = Server::start_with(&["--appendonly", filename]);
+            let mut watcher = Client::new(&server);
+            let mut c = Client::new(&server);
+            assert_eq!(c.call(&[b"SADD", b"kept", b"old", b"older"]), integer(2));
+            assert_eq!(c.call(&[b"HSET", b"gone", b"field", b"value"]), integer(1));
+            assert_eq!(c.call(&[b"PEXPIRE", b"gone", b"600000"]), integer(1));
+            assert_eq!(watcher.call(&[b"WATCH", b"gone"]), ok());
+            assert!(info(&mut c).contains("reru_expiry_index_keys:1\r\n"));
+
+            // Pipelined, so the write arrives right behind the flush.
+            c.send_pipeline(&[flush, &[b"SADD", b"kept", b"new"]]);
+            assert_eq!(c.read(), ok());
+            assert_eq!(c.read(), integer(1));
+
+            assert_eq!(c.call(&[b"DBSIZE"]), integer(1));
+            assert_eq!(c.call(&[b"EXISTS", b"gone"]), integer(0));
+            assert!(info(&mut c).contains("reru_expiry_index_keys:0\r\n"));
+            assert_eq!(
+                c.call(&[b"SCAN", b"0"]),
+                array(vec![bulk(b"0"), array(vec![bulk(b"kept")])])
+            );
+            assert_eq!(watcher.call(&[b"MULTI"]), ok());
+            assert_eq!(watcher.call(&[b"PING"]), queued());
+            assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+        }
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut c = Client::new(&server);
+        assert_eq!(c.call(&[b"DBSIZE"]), integer(1));
+        assert_eq!(
+            c.call(&[b"SMEMBERS", b"kept"]),
+            array(vec![bulk(b"new")]),
+            "after {flush:?}"
+        );
+        drop(server);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+fn info(client: &mut Client) -> String {
+    match client.call(&[b"INFO"]) {
+        Reply::Bulk(Some(text)) => String::from_utf8(text).unwrap(),
+        other => panic!("unexpected INFO reply: {other:?}"),
+    }
 }

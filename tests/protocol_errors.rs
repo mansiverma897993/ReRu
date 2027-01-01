@@ -28,6 +28,17 @@ fn send(frame: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn client_rejects_combined_length_one_byte_over_limit() {
+    // GET fits, as does the key alone. Reject their sum before reading the key.
+    let key_len = reru::protocol::MAX_BULK - 2;
+    let frame = format!("*2\r\n$3\r\nGET\r\n${key_len}\r\n");
+    assert_eq!(
+        send(frame.as_bytes()),
+        b"-ERR Protocol error: invalid bulk length\r\n"
+    );
+}
+
+#[test]
 fn malformed_frames_get_a_protocol_error_then_close() {
     for (frame, reply) in [
         (

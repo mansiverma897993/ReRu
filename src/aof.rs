@@ -180,8 +180,7 @@ fn command(output: &mut Vec<u8>, args: &[&[u8]]) {
     }
 }
 
-// Keep every replayed command under the protocol bulk limit. Values can be
-// much larger than the argument-count chunks alone would allow.
+// Target payload size for batching. An indivisible item can exceed it.
 const MAX_REPLAY_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 
 fn chunk_items<'a, I>(items: I, mut emit: impl FnMut(Vec<&'a [u8]>))
@@ -323,6 +322,9 @@ fn append_value(output: &mut Vec<u8>, key: &[u8], entry: &Entry) -> io::Result<(
                     command(output, &[b"VADD", key, b"FP32", &bytes, member, b"NOQUANT"]);
                 } else {
                     command(output, &[b"VADD", key, b"FP32", &bytes, member]);
+                }
+                if !vector.attribute.is_empty() {
+                    command(output, &[b"VSETATTR", key, member, &vector.attribute]);
                 }
             }
         }
@@ -489,6 +491,18 @@ fn clamp_field_deadline(command: &mut [Vec<u8>]) {
     }
 }
 
+fn read_replay_command(
+    reader: &mut impl io::BufRead,
+    max_bulk: usize,
+) -> io::Result<Option<Vec<Vec<u8>>>> {
+    // RENAME or COPY can pair an indivisible item with a longer key.
+    // VADD rewrites text components as FP32. Allow one full vector plus
+    // 1 KiB for generated metadata such as an expanded decimal ZADD score.
+    let vector_bytes = crate::vector_sets::MAX_DIMENSIONS * size_of::<f32>();
+    let max_total = 2 * max_bulk + vector_bytes + 1024;
+    protocol::read_command_with_limits(reader, protocol::MAX_ARGS, max_bulk, max_total)
+}
+
 pub fn replay(path: &Path, store: &Store) -> io::Result<()> {
     let file = OpenOptions::new()
         .create(true)
@@ -501,7 +515,7 @@ pub fn replay(path: &Path, store: &Store) -> io::Result<()> {
     let mut transaction: Option<Vec<Vec<Vec<u8>>>> = None;
     let mut partial_tail = false;
     loop {
-        let command = match protocol::read_command(&mut reader) {
+        let command = match read_replay_command(&mut reader, protocol::MAX_BULK) {
             Ok(Some(command)) => command,
             Ok(None) => break,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -550,6 +564,68 @@ pub fn replay(path: &Path, store: &Store) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_handles_a_longer_key_and_an_expanded_score() {
+        // Scale down the client limit. Both ZADD k 1e300 <member> and
+        // RENAME k <key> fit, but rewrite prints the score in decimal.
+        let limit = 1024;
+        let key = vec![b'k'; limit - 7];
+        let member = vec![b'm'; limit - 10];
+        let mut set = crate::sorted_sets::SortedSet::default();
+        set.insert(member.clone(), 1e300);
+        let entry = Entry {
+            value: Value::SortedSet(set),
+            expires_at: None,
+        };
+        let mut output = Vec::new();
+        append_value(&mut output, &key, &entry).unwrap();
+        let args = read_replay_command(&mut output.as_slice(), limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            args,
+            [
+                b"ZADD".to_vec(),
+                key,
+                1e300_f64.to_string().into_bytes(),
+                member
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_handles_a_longer_key_and_fp32_vector_expansion() {
+        use crate::vector_sets::{Quantization, VectorSet, MAX_DIMENSIONS};
+
+        // Scale the client limit down to the size of the rewritten FP32 argument.
+        let limit = MAX_DIMENSIONS * size_of::<f32>();
+        let key = vec![b'k'; limit - b"RENAME".len() - 1];
+        // VADD k VALUES <count> followed by one "1" per dimension and the member.
+        let overhead = b"VADDkVALUES".len() + MAX_DIMENSIONS.to_string().len() + MAX_DIMENSIONS;
+        let member = vec![b'm'; limit - overhead];
+        let mut set = VectorSet::new(MAX_DIMENSIONS, Quantization::Q8);
+        set.insert(member.clone(), vec![1.0; MAX_DIMENSIONS]);
+        let entry = Entry {
+            value: Value::VectorSet(set),
+            expires_at: None,
+        };
+        let mut output = Vec::new();
+        append_value(&mut output, &key, &entry).unwrap();
+        let args = read_replay_command(&mut output.as_slice(), limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            args,
+            [
+                b"VADD".to_vec(),
+                key,
+                b"FP32".to_vec(),
+                1.0_f32.to_le_bytes().repeat(MAX_DIMENSIONS),
+                member
+            ]
+        );
+    }
 
     #[test]
     fn large_values_are_chunked_below_the_replay_limit() {

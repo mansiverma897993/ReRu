@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Redis RDB wire-format interoperability. Encodings are implemented from the
 //! published format, with fixtures and cross-server tests as compatibility checks.
+use crate::collections::{FieldDeadline, HashValue, MAX_FIELD_DEADLINE_MS};
 use crate::{mark_modified, protocol, remove_expired, sorted_sets::SortedSet, Entry, Store, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -10,6 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const VERSION: u16 = 10;
+// Redis 7.4 added hash field deadlines and writes them with version 12. Older
+// servers refuse that version up front instead of failing on an unknown type.
+const FIELD_DEADLINE_VERSION: u16 = 12;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
 static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -110,14 +114,17 @@ impl<'a> Decoder<'a> {
             .ok_or_else(|| invalid("RDB decoded data exceeds limit"))?;
         Ok(())
     }
-    fn length_from(&mut self, first: u8) -> io::Result<usize> {
-        let n = match first >> 6 {
+    fn number_from(&mut self, first: u8) -> io::Result<u64> {
+        Ok(match first >> 6 {
             0 => u64::from(first),
             1 => (u64::from(first & 63) << 8) | u64::from(self.byte()?),
             2 if first == 0x80 => u32::from_be_bytes(self.take(4)?.try_into().unwrap()) as u64,
             2 if first == 0x81 => u64::from_be_bytes(self.take(8)?.try_into().unwrap()),
             _ => return Err(invalid("invalid RDB length encoding")),
-        };
+        })
+    }
+    fn length_from(&mut self, first: u8) -> io::Result<usize> {
+        let n = self.number_from(first)?;
         usize::try_from(n).map_err(|_| invalid("RDB length overflow"))
     }
     fn length(&mut self) -> io::Result<usize> {
@@ -236,6 +243,46 @@ impl<'a> Decoder<'a> {
                 self.budget(items.len().saturating_mul(32))?;
                 collection(1, items)
             }
+            24 => {
+                let earliest = u64::from_le_bytes(self.take(8)?.try_into().unwrap());
+                let count = self.count()?;
+                let mut fields = Vec::new();
+                for _ in 0..count {
+                    let first = self.byte()?;
+                    // Zero means no deadline, so the earliest one is stored as 1.
+                    let deadline = match self.number_from(first)? {
+                        0 => None,
+                        n => Some(
+                            earliest
+                                .checked_add(n - 1)
+                                .ok_or_else(|| invalid("RDB field expiry overflow"))?,
+                        ),
+                    };
+                    fields.push((self.string()?, self.string()?, deadline));
+                }
+                hash_with_deadlines(fields)
+            }
+            25 => {
+                // The time in front is only a hint. Redis does not check it, and
+                // leaves an old one there after HPERSIST or HDEL.
+                self.take(8)?;
+                let bytes = self.string()?;
+                let items = listpack(&bytes)?;
+                self.budget(items.len().saturating_mul(32))?;
+                if items.is_empty() || !items.len().is_multiple_of(3) {
+                    return Err(invalid("invalid RDB hash field triples"));
+                }
+                let mut fields = Vec::new();
+                let mut items = items.into_iter();
+                while let Some(field) = items.next() {
+                    let value = items.next().unwrap();
+                    let deadline = protocol::parse_int(&items.next().unwrap())
+                        .and_then(|n| u64::try_from(n).ok())
+                        .ok_or_else(|| invalid("invalid RDB field expiry"))?;
+                    fields.push((field, value, (deadline != 0).then_some(deadline)));
+                }
+                hash_with_deadlines(fields)
+            }
             28 => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "RDB arrays are not supported yet",
@@ -290,6 +337,31 @@ fn collection(kind: u8, items: Vec<Vec<u8>>) -> io::Result<Value> {
         }
         _ => unreachable!(),
     }
+}
+
+// Fields whose time has passed are dropped, so the hash can end up empty.
+fn hash_with_deadlines(fields: Vec<(Vec<u8>, Vec<u8>, Option<u64>)>) -> io::Result<Value> {
+    let now = Instant::now();
+    let epoch = epoch_millis();
+    let mut hash = HashValue::default();
+    for (field, value, deadline) in fields {
+        if let Some(time) = deadline {
+            // No command can set a later time, and AOF replay would clamp it.
+            if i128::from(time) > MAX_FIELD_DEADLINE_MS {
+                return Err(invalid("RDB field expiry overflow"));
+            }
+            let at = now
+                .checked_add(Duration::from_millis(time.saturating_sub(epoch)))
+                .ok_or_else(|| invalid("RDB field expiry overflow"))?;
+            let unix_ms = time as i64;
+            hash.set_deadline(&field, Some(FieldDeadline { at, unix_ms }));
+        }
+        if hash.insert(field, value).is_some() {
+            return Err(invalid("duplicate RDB hash field"));
+        }
+    }
+    hash.prune(now);
+    Ok(Value::Hash(hash))
 }
 
 fn expand_lzf(bytes: &[u8], size: usize) -> io::Result<Vec<u8>> {
@@ -395,18 +467,22 @@ fn listpack(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
     Ok(items)
 }
 
-fn put_length(out: &mut Vec<u8>, n: usize) {
+fn put_number(out: &mut Vec<u8>, n: u64) {
     if n < 64 {
         out.push(n as u8);
     } else if n < 16384 {
         out.extend([0x40 | (n >> 8) as u8, n as u8]);
-    } else if n <= u32::MAX as usize {
+    } else if n <= u64::from(u32::MAX) {
         out.push(0x80);
         out.extend((n as u32).to_be_bytes());
     } else {
         out.push(0x81);
-        out.extend((n as u64).to_be_bytes());
+        out.extend(n.to_be_bytes());
     }
+}
+
+fn put_length(out: &mut Vec<u8>, n: usize) {
+    put_number(out, n as u64);
 }
 
 fn put_string(out: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
@@ -418,7 +494,14 @@ fn put_string(out: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn put_value(out: &mut Vec<u8>, key: Option<&[u8]>, value: &Value) -> io::Result<()> {
+// Returns the RDB version that the value needs. The caller skips values that
+// are not live at `now`.
+fn put_value(
+    out: &mut Vec<u8>,
+    key: Option<&[u8]>,
+    value: &Value,
+    now: Instant,
+) -> io::Result<u16> {
     let count = match value {
         Value::List(items) => Some(items.len()),
         Value::Set(items) => Some(items.len()),
@@ -429,12 +512,14 @@ fn put_value(out: &mut Vec<u8>, key: Option<&[u8]>, value: &Value) -> io::Result
     if count.is_some_and(|n| n == 0 || n > MAX_ITEMS) {
         return Err(invalid("RDB collection size exceeds supported range"));
     }
+    let mut version = VERSION;
     let kind = match value {
         Value::String(_) => 0,
         Value::List(_) => 1,
         Value::Set(_) => 2,
-        Value::Hash(fields) if !fields.deadlines().is_empty() => {
-            return Err(invalid("RDB hash field expiry is not supported yet"));
+        Value::Hash(hash) if hash.has_live_deadlines(now) => {
+            version = FIELD_DEADLINE_VERSION;
+            24
         }
         Value::Hash(_) => 4,
         Value::SortedSet(_) => 5,
@@ -462,11 +547,27 @@ fn put_value(out: &mut Vec<u8>, key: Option<&[u8]>, value: &Value) -> io::Result
                 put_string(out, item)?;
             }
         }
-        Value::Hash(items) => {
-            put_length(out, items.len());
-            let mut items: Vec<_> = items.iter().collect();
-            items.sort_by_key(|(k, _)| *k);
-            for (field, value) in items {
+        Value::Hash(hash) => {
+            // Expired fields can still be in memory.
+            let mut fields: Vec<_> = hash
+                .iter()
+                .map(|(field, value)| (field, value, hash.deadline_record(field)))
+                .filter(|(.., deadline)| deadline.is_none_or(|deadline| deadline.at > now))
+                .collect();
+            fields.sort_by_key(|(field, ..)| *field);
+            let earliest = fields
+                .iter()
+                .filter_map(|(.., deadline)| Some(deadline.as_ref()?.unix_ms))
+                .min();
+            if let Some(earliest) = earliest {
+                out.extend(earliest.to_le_bytes());
+            }
+            put_length(out, fields.len());
+            for (field, value, deadline) in fields {
+                if let Some(earliest) = earliest {
+                    let number = deadline.map_or(0, |at| at.unix_ms.abs_diff(earliest) + 1);
+                    put_number(out, number);
+                }
                 put_string(out, field)?;
                 put_string(out, value)?;
             }
@@ -482,7 +583,7 @@ fn put_value(out: &mut Vec<u8>, key: Option<&[u8]>, value: &Value) -> io::Result
         Value::VectorSet(_) => unreachable!(),
         Value::Array(_) => unreachable!(),
     }
-    Ok(())
+    Ok(version)
 }
 
 pub fn encode(entries: &HashMap<Vec<u8>, Entry>) -> io::Result<Vec<u8>> {
@@ -492,20 +593,22 @@ pub fn encode(entries: &HashMap<Vec<u8>, Entry>) -> io::Result<Vec<u8>> {
     let mut out = format!("REDIS{VERSION:04}").into_bytes();
     out.extend([254, 0]);
     let now = Instant::now();
+    let mut version = VERSION;
     let mut items: Vec<_> = entries.iter().collect();
     items.sort_by_key(|(k, _)| *k);
     for (key, entry) in items {
+        if !entry.is_live_at(now) {
+            continue;
+        }
         if let Some(deadline) = entry.expires_at {
-            if deadline.at <= now {
-                continue;
-            }
             let millis =
                 u64::try_from(deadline.unix_ms).map_err(|_| invalid("RDB expiry overflow"))?;
             out.push(252);
             out.extend(millis.to_le_bytes());
         }
-        put_value(&mut out, Some(key), &entry.value)?;
+        version = version.max(put_value(&mut out, Some(key), &entry.value, now)?);
     }
+    out[5..9].copy_from_slice(format!("{version:04}").as_bytes());
     out.push(255);
     out.extend(crc64(&out).to_le_bytes());
     if out.len() > MAX_BYTES {
@@ -597,6 +700,10 @@ pub fn decode(bytes: &[u8]) -> io::Result<HashMap<Vec<u8>, Entry>> {
                     }),
                     None => None,
                 };
+                // Every field of it has expired.
+                if matches!(&value, Value::Hash(hash) if hash.is_empty()) {
+                    continue;
+                }
                 entries.insert(key, Entry { value, expires_at });
             }
         }
@@ -645,10 +752,10 @@ fn save_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn dump(value: &Value) -> io::Result<Vec<u8>> {
+fn dump(value: &Value, now: Instant) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    put_value(&mut out, None, value)?;
-    out.extend(VERSION.to_le_bytes());
+    let version = put_value(&mut out, None, value, now)?;
+    out.extend(version.to_le_bytes());
     out.extend(crc64(&out).to_le_bytes());
     if out.len() > MAX_BYTES {
         return Err(invalid("DUMP output exceeds limit"));
@@ -694,9 +801,13 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         b"DUMP" => {
             let mut entries = store.entries.lock().unwrap();
             remove_expired(&mut entries, &command[1]);
-            match entries.get(&command[1]) {
+            let now = Instant::now();
+            match entries
+                .get(&command[1])
+                .filter(|entry| entry.is_live_at(now))
+            {
                 None => b"$-1\r\n".to_vec(),
-                Some(entry) => match dump(&entry.value) {
+                Some(entry) => match dump(&entry.value, now) {
                     Ok(bytes) => protocol::bulk(&bytes),
                     Err(error) => protocol::error(&error.to_string()),
                 },
@@ -745,7 +856,9 @@ fn restore(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     } else {
         ttl as u64
     };
-    if absolute && ttl != 0 && remaining == 0 {
+    let expired = (absolute && ttl != 0 && remaining == 0)
+        || matches!(&value, Value::Hash(hash) if hash.is_empty());
+    if expired {
         if entries.remove(&command[1]).is_some() {
             mark_modified(store, &command[1]);
         }
@@ -782,13 +895,6 @@ fn save(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     // Clone while the command gate is held, so the worker saves one coherent point in time.
     let entries = store.entries.lock().unwrap().snapshot();
-    if entries
-        .values()
-        .any(|entry| matches!(&entry.value, Value::Hash(hash) if !hash.deadlines().is_empty()))
-    {
-        store.rdb.saving.store(false, Ordering::Release);
-        return protocol::error("RDB hash field expiry is not supported yet");
-    }
     if entries
         .values()
         .any(|entry| matches!(&entry.value, Value::VectorSet(_)))
@@ -871,12 +977,49 @@ mod tests {
         corrupt[12] ^= 1;
         assert!(decode(&corrupt).is_err());
         assert_eq!(decode(&bytes).unwrap().len(), 1);
-        let mut payload = dump(&Value::String(b"hello".to_vec())).unwrap();
+        let mut payload = dump(&Value::String(b"hello".to_vec()), Instant::now()).unwrap();
         payload[0] = 99;
         let split = payload.len() - 8;
         let crc = crc64(&payload[..split]);
         payload[split..].copy_from_slice(&crc.to_le_bytes());
         assert!(restore_value(&payload).is_err());
+    }
+
+    #[test]
+    fn expired_fields_in_memory_are_not_written() {
+        let now = Instant::now();
+        let hash = |fields: &[(&[u8], Option<u64>)]| {
+            let mut hash = HashValue::default();
+            for (name, remaining) in fields {
+                // The reader would drop a time in the past, so none is stored.
+                let deadline = remaining.map(|ms| FieldDeadline {
+                    at: now + Duration::from_millis(ms),
+                    unix_ms: 4_102_444_800_000 + ms as i64,
+                });
+                hash.set_deadline(name, deadline);
+                hash.insert(name.to_vec(), b"value".to_vec());
+            }
+            Entry {
+                value: Value::Hash(hash),
+                expires_at: None,
+            }
+        };
+        let (gone, soon) = (Some(0), Some(60_000));
+        let memory = HashMap::from([
+            (b"1".to_vec(), hash(&[(b"a", gone), (b"b", gone)])),
+            (b"2".to_vec(), hash(&[(b"a", gone), (b"c", None)])),
+        ]);
+        let live = HashMap::from([(b"2".to_vec(), hash(&[(b"c", None)]))]);
+        let bytes = encode(&memory).unwrap();
+        assert_eq!(bytes, encode(&live).unwrap());
+        assert!(bytes.starts_with(b"REDIS0010"));
+
+        let fields: [(&[u8], _); 3] = [(b"a", gone), (b"b", soon), (b"c", None)];
+        let memory = hash(&fields);
+        let live = hash(&fields[1..]);
+        let bytes = dump(&memory.value, Instant::now()).unwrap();
+        assert_eq!(bytes, dump(&live.value, Instant::now()).unwrap());
+        assert_eq!(bytes[0], 24);
     }
 
     #[test]

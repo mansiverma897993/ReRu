@@ -55,7 +55,7 @@ fn number(raw: &[u8]) -> Result<u64> {
         .ok_or_else(|| protocol::error("value is not an integer or out of range"))
 }
 /// Option names are C strings: a NUL terminates the comparison.
-fn cstr_eq(token: &[u8], name: &[u8]) -> bool {
+pub(crate) fn cstr_eq(token: &[u8], name: &[u8]) -> bool {
     token
         .split(|byte| *byte == 0)
         .next()
@@ -278,16 +278,6 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
     Some(execute_inner(command, store).unwrap_or_else(|error| error))
 }
 
-fn help(lines: &[&str]) -> Vec<u8> {
-    let mut reply = format!("*{}\r\n", lines.len());
-    for line in lines {
-        reply.push('+');
-        reply.push_str(line);
-        reply.push_str("\r\n");
-    }
-    reply.into_bytes()
-}
-
 const XGROUP_HELP: &[&str] = &[
     "XGROUP HELP",
     "XGROUP CREATE <key> <group> <id|$> [MKSTREAM] [ENTRIESREAD <n>]",
@@ -306,8 +296,8 @@ const XINFO_HELP: &[&str] = &[
 
 fn execute_inner(c: &[Vec<u8>], store: &Store) -> Result<Vec<u8>> {
     match help_name(c) {
-        Some("xgroup|help") => return Ok(help(XGROUP_HELP)),
-        Some(_) => return Ok(help(XINFO_HELP)),
+        Some("xgroup|help") => return Ok(protocol::help(XGROUP_HELP)),
+        Some(_) => return Ok(protocol::help(XINFO_HELP)),
         None => {}
     }
     match c[0].to_ascii_uppercase().as_slice() {
@@ -360,9 +350,6 @@ fn group_command(c: &[Vec<u8>], store: &Store) -> Result<Vec<u8>> {
     remove_expired(&mut entries, key);
     let missing = !entries.contains_key(key);
     if missing {
-        if sub == b"DESTROY" {
-            return Ok(integer(0));
-        }
         if !(create && mkstream) {
             return Err(protocol::error("The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
         }
@@ -639,12 +626,15 @@ pub fn blocking_read(
     let blocking = options.block.is_some() && options.ids.iter().all(Option::is_none);
     let mut waiter = crate::waiters::Waiter::new(store, Some(probe));
     loop {
-        if probe.disconnected() {
+        if options.block.is_some() && probe.disconnected() {
             return Ok(b"*-1\r\n".to_vec());
         }
         let gate = store.command_gate.lock().unwrap();
         if probe.killed() {
             return Ok(b"*-1\r\n".to_vec());
+        }
+        if waiter.read_only() {
+            return Ok(crate::READONLY_ERROR.to_vec());
         }
         if waiter.cancelled(deadline) {
             return Ok(crate::blocking_timeout_reply(Some(probe)));

@@ -15,21 +15,27 @@ tests; it does not certify complete compatibility with Redis.
 | Hashes | `HSET`, `HMSET`, `HSETNX`, `HGET`, `HGETDEL`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX` | Binary fields/values, multiple field updates, missing-field nil replies, increments, cursor iteration, per-field expiry and conditional TTL changes; HSETEX/HGETEX/HEXPIRE accept options before or after FIELDS, field deadlines use Redis's 46-bit millisecond cap, HTTL rounds up, and HEXPIRETIME rounds the absolute second up |
 | Sets | `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SUNIONCARD`, `SINTER`, `SINTERCARD`, `SDIFF`, `SDIFFCARD`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SSCAN` | Binary members, deduplication, membership, cardinality, random selection, atomic moves, set algebra and cursor iteration; exact SINTERCARD/SUNIONCARD/SDIFFCARD with LIMIT |
 | Sorted sets | `ZADD`, `ZINCRBY`, `ZCARD`, `ZSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGESTORE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZCOUNT`, `ZLEXCOUNT`, `ZREM`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYLEX`, `ZMSCORE`, `ZSCAN`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZDIFF`, `ZDIFFSTORE`, `ZINTERCARD` | Score-ordered members, rank, score and lex ranges, ZADD NX/XX/GT/LT/CH/INCR, cursor iteration, range removal, ordered and multi-key blocking pops, weighted algebra and destination storing |
-| Vector sets | `VADD`, `VCARD`, `VDIM`, `VEMB`, `VREM`, `VSIM` | Bounded VALUES/FP32 inserts, Q8 or NOQUANT storage, binary members, exact `VSIM ... TRUTH` with COUNT and WITHSCORES |
+| Vector sets | `VADD`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VREM`, `VSETATTR`, `VSIM` | Bounded VALUES/FP32 inserts, Q8 or NOQUANT storage, binary members, one attribute per member, exact `VSIM ... TRUTH` with COUNT and WITHSCORES |
 | Bitmaps | `SETBIT`, `GETBIT`, `BITCOUNT`, `BITOP`, `BITPOS`, `BITFIELD`, `BITFIELD_RO` | Bitmaps stored as strings, byte/bit count ranges, AND/OR/XOR/NOT; bitfield GET/SET/INCRBY, signed/unsigned widths, `#` offsets and WRAP/SAT/FAIL overflow modes |
 | HyperLogLog | `PFADD`, `PFCOUNT`, `PFMERGE` | Approximate distinct counts, multi-key unions, binary members, Redis dense/sparse interchange, cached cardinality |
 | Geospatial | `GEOADD`, `GEOPOS`, `GEOHASH`, `GEODIST`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS`, `GEORADIUSBYMEMBER`, `GEORADIUS_RO`, `GEORADIUSBYMEMBER_RO` | Geo points use sorted-set scores; NX/XX/CH, positions and distances, radius/box search, sort/count, decorated results, and destination storing |
+| Sorting | `SORT`, `SORT_RO` | Numeric or `ALPHA` order of lists, sets and sorted-set members with ASC/DESC and `LIMIT`; `BY` and `GET` patterns for strings and hash fields; `SORT ... STORE` writes a list |
 | Keyspace | `TYPE`, `DEL`, `UNLINK`, `EXISTS`, `TOUCH`, `DBSIZE`, `KEYS`, `SCAN`, `RANDOMKEY`, `COPY`, `RENAME`, `RENAMENX`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `OBJECT ENCODING`, `OBJECT REFCOUNT`, `MEMORY USAGE`, `FLUSHDB`, `FLUSHALL` | Multiple keys, glob and type filtered scanning, rename/copy with TTL, relative/absolute expiry conditions with `EXPIRETIME` rounding half up and `PEXPIRETIME` exact for absolute deadlines, advisory encoding labels with Redis 8 thresholds, constant reference counts, logical per-key memory estimates, whole-database flush |
 | Transactions | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | Queuing, atomic execution relative to other commands, runtime errors, optimistic locking |
-| Pub/Sub | `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBSUB` | Binary channels/messages, glob patterns, RESP2 subscribed mode, CHANNELS/NUMSUB/NUMPAT; local process only. Each subscriber has its own output buffer and writer thread; frames are queued whole, a publish never waits for a slow reader or skips a live listener, and a subscriber is dropped only above 32 MiB of buffered output or after staying above 8 MiB for 60 seconds. `UNSUBSCRIBE`/`PUNSUBSCRIBE` without names replies in sorted order where Redis uses hash order |
+| Pub/Sub | [`PUBSUB HELP`](https://redis.io/docs/latest/commands/pubsub-help/), `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBSUB` | Binary channels/messages, glob patterns, RESP2 subscribed mode, CHANNELS/NUMSUB/NUMPAT; local process only. Each subscriber has its own output buffer and writer thread; frames are queued whole, a publish never waits for a slow reader or skips a live listener, and a subscriber is dropped only above 32 MiB of buffered output or after staying above 8 MiB for 60 seconds. `UNSUBSCRIBE`/`PUNSUBSCRIBE` without names replies in sorted order where Redis uses hash order |
 | Connection close | `QUIT` | Ignores extra arguments, replies OK, and closes the connection |
 | Authentication | `AUTH`, `ACL WHOAMI` | Startup-configured password for the default user, connection-local authentication and authenticated ReRu replication |
-| Configuration | `CONFIG GET`, `CONFIG SET`, [`CONFIG RESETSTAT`](https://redis.io/docs/latest/commands/config-resetstat/) | Runtime `maxmemory`, `maxmemory-policy`, `maxclients`, `latency-monitor-threshold`, `slowlog-log-slower-than`, and `slowlog-max-len`; GET also reports AOF enabled/fsync mode, configured RDB dir/dbfilename, actual bound address through `bind`, and actual bound port through `port` (including OS-assigned ephemeral ports); `bind` and `port` are read-only at runtime; RESETSTAT clears counters exposed by INFO and leaves the slowlog intact |
-| Observability | `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/), [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), [`SLOWLOG LEN`](https://redis.io/docs/latest/commands/slowlog-len/), [`SLOWLOG RESET`](https://redis.io/docs/latest/commands/slowlog-reset/) | Partial `memory`, `stats`, `clients`, `persistence`, `commandstats`, and `keyspace` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases (`INFO keyspace` reports `db0` with `keys`, `expires`, `avg_ttl`, and `subexpiry`); only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command. The slowlog records the newest commands first, keeps at most `slowlog-max-len` entries, treats a negative `slowlog-log-slower-than` as disabled, and truncates entries to 32 arguments and 128 bytes per argument; `SLOWLOG GET` defaults to 10 entries and accepts `-1` for all. Blocking commands are not added to the slowlog and queued commands are not logged individually |
+| Configuration | [`CONFIG HELP`](https://redis.io/docs/latest/commands/config-help/), `CONFIG GET`, `CONFIG SET`, [`CONFIG RESETSTAT`](https://redis.io/docs/latest/commands/config-resetstat/) | Runtime `maxmemory`, `maxmemory-policy`, `maxclients`, `latency-monitor-threshold`, `slowlog-log-slower-than`, and `slowlog-max-len`; GET also reports AOF enabled/fsync mode, configured RDB dir/dbfilename, actual bound address through `bind`, and actual bound port through `port` (including OS-assigned ephemeral ports); `bind` and `port` are read-only at runtime; RESETSTAT clears counters exposed by INFO and leaves the slowlog intact |
+| Observability | `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/), [`LATENCY HISTOGRAM`](https://redis.io/docs/latest/commands/latency-histogram/), [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), [`SLOWLOG LEN`](https://redis.io/docs/latest/commands/slowlog-len/), [`SLOWLOG RESET`](https://redis.io/docs/latest/commands/slowlog-reset/) | Partial `server`, `memory`, `stats`, `clients`, `persistence`, `commandstats`, `latencystats`, and `keyspace` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases (`INFO keyspace` reports `db0` with `keys`, `expires`, `avg_ttl`, and `subexpiry`); only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command. `LATENCY HISTOGRAM` does not use that monitor: it is always on and counts queued commands one by one. The slowlog records the newest commands first, keeps at most `slowlog-max-len` entries, treats a negative `slowlog-log-slower-than` as disabled, and truncates entries to 32 arguments and 128 bytes per argument; `SLOWLOG GET` defaults to 10 entries and accepts `-1` for all. Blocking commands are not added to the slowlog and queued commands are not logged individually |
+| Replication | [`REPLICAOF`](https://redis.io/docs/latest/commands/replicaof/) | Runtime promotion and retargeting between ReRu servers; see [Persistence and replication](#persistence-and-replication) |
 | Server time | `TIME` | Epoch seconds and microseconds as RESP2 bulk strings |
-| Persistence | `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, `RESTORE`, `BGREWRITEAOF` | Initial Redis RDB interoperability; supported values, key expiry, checksums, REPLACE/ABSTTL; manual single-file AOF compaction |
+| Persistence | `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, `RESTORE`, `BGREWRITEAOF` | Initial Redis RDB interoperability; supported values, key and hash field expiry, checksums, REPLACE/ABSTTL; manual single-file AOF compaction |
 | Command introspection | [`COMMAND`](https://redis.io/docs/latest/commands/command/), `COMMAND COUNT`, `COMMAND INFO` | Lists ReRu's implemented command metadata, counts entries, or looks up names |
-| Two-node Cluster | `CLUSTER KEYSLOT`, `CLUSTER SHARDS`, `CLUSTER SLOTS`, `CLUSTER SETSLOT`, `ASKING`, `MIGRATE` | Manual slot migration and binary-safe ReRu-to-ReRu key transfer, ASK/MOVED/TRYAGAIN, persistent ownership with `--cluster-state`; no gossip or failover |
+| Two-node Cluster | `CLUSTER KEYSLOT`, `CLUSTER SHARDS`, `CLUSTER SLOTS`, `CLUSTER SETSLOT`, `CLUSTER COUNTKEYSINSLOT`, `CLUSTER GETKEYSINSLOT`, `ASKING`, `MIGRATE` | Manual slot migration and binary-safe ReRu-to-ReRu key transfer, ASK/MOVED/TRYAGAIN, persistent ownership with `--cluster-state`; no gossip or failover |
+
+`GEOHASH key` and `GEOPOS key` return an empty array when no members are
+provided. Omitting the key returns an arity error, and a non-sorted-set key
+returns `WRONGTYPE`.
 
 `COMMAND` entries use the ten-field Redis 8 reply shape: name, arity, flags,
 first/last/step key positions, ACL categories, tips, key specifications, and
@@ -49,8 +55,8 @@ entries, and `COMMAND COUNT` counts those entries. Redis documents
 [`XINFO HELP`](https://redis.io/docs/latest/commands/xinfo-help/) return RESP2
 arrays of simple strings with ReRu's supported stream syntax.
 
-ReRu lists **273 commands and subcommands**. Of these, **267 match (58.2%)** the
-459 entries in the pinned Redis 8.10.2 command JSON inventory. The other six
+ReRu lists **284 commands and subcommands**. Of these, **276 match (60.1%)** the
+459 entries in the pinned Redis 8.10.2 command JSON inventory. The other eight
 are vector commands absent from that inventory. This measures command names.
 Run
 `powershell -File scripts/command_coverage.ps1 -RedisSource PATH_TO_REDIS_8_10_2`
@@ -120,6 +126,50 @@ cover exact replies, legacy option/unit errors, binary names, destination
 overwrite/deletion, WATCH, transactions and AOF restart, with an optional
 Redis 8.10.2 differential test. Cross-dateline box behavior remains unverified.
 
+`SORT` and `SORT_RO` accept a list, a set or a sorted set. A sorted set is
+sorted by member, not by score. Numbers are compared as doubles and may be
+decimal, hexadecimal or infinite. Any other element fails the command, even one
+that `LIMIT` leaves out. Equal numbers such as `1` and `1.0` are ordered by
+their bytes. `ALPHA` compares bytes, like Redis with `LC_COLLATE=C`; other
+collations are not supported. As in Redis, a zero byte ends that comparison when
+the result is returned and not stored. Strings of a list that tie this way stay
+in list order, as in the default Redis image; Redis on macOS and in the Alpine
+image orders them differently. Redis has no fixed order for such ties in sets
+and sorted sets, where ReRu compares the remaining bytes. `SORT` counts as a
+write even without `STORE`, so a read-only replica refuses it and runs
+`SORT_RO`. Above `maxmemory` Redis refuses every `SORT`; ReRu refuses only a
+`STORE` that would grow the dataset.
+
+`BY` sorts by the value of another key for each element. The element takes the
+place of the first `*` in the pattern, and `->field` behind it reads a hash field.
+A value that is missing, expired or of another type counts as 0, or with `ALPHA`
+as less than an empty string; any other value that is not a number fails the
+command without `ALPHA`. Equal numbers are ordered by the bytes of the elements.
+Equal strings stay in list order, as they do in the default Redis image when
+`LIMIT` leaves nothing out. In sets and sorted sets, where Redis has no fixed
+order for them, ReRu compares the bytes of the elements. `BY` with a pattern
+without `*` turns sorting off: a list keeps its order, a sorted set is returned by
+score and a set in byte order, each reversed by `DESC`. Redis has that order for a
+set only with `STORE`. `GET` returns nil for a missing value, which `STORE` writes
+as an empty string, and for every pattern without `*` except `#`, the element
+itself. In Cluster mode a pattern is refused with the error Redis gives, unless a
+hash tag in front of the `*` has the slot of the sorted key.
+
+Outside MULTI, `SORT` holds the command gate to copy the elements and to write
+the `STORE` list, but not while it sorts, so other clients are served meanwhile.
+The copy needs memory in proportion to the key. If the source is written during
+the sort, `STORE` sorts it again with the gate held, so the stored list is never
+older than the source. Inside MULTI the gate is held throughout. What `BY` and
+`GET` read is copied together with the elements, so all of it is from the same
+moment. Where that is not possible the gate is held throughout as well: for
+`STORE` with a pattern that reads other keys, and for a `GET` that has to wait for
+the sort because of `LIMIT`. Tests in
+`tests/sort.rs` cover exact replies, error precedence, WATCH, blocked clients,
+AOF restart, replicas and concurrent writes, and optional differential tests
+compare both commands with Redis 8.10.2. Redis documents
+[SORT](https://redis.io/docs/latest/commands/sort/) and
+[SORT_RO](https://redis.io/docs/latest/commands/sort_ro/).
+
 WATCH tracks writes even if the resulting value is unchanged, missing-key
 creation/deletion, and natural expiry. EXEC and DISCARD clear the connection's
 watches; UNWATCH clears them outside MULTI. Inside MULTI, UNWATCH is queued.
@@ -144,11 +194,9 @@ HSETEX support their Redis 8 expiry, persistence, and conditional options. A
 field's TTL is cleared by HSET/HMSET/HDEL and preserved by HINCRBY/HINCRBYFLOAT.
 Expired fields disappear on reads and through the background expiry worker,
 which indexes each hash by its next field deadline. Field deadlines survive ReRu
-snapshots, AOF replay and rewrite, and ReRu-to-ReRu replication. Redis RDB
-SAVE/BGSAVE and DUMP **reject hashes with live field TTLs** rather than silently
-dropping them; Redis RDB hash-field expiry encoding and RESTORE interoperability
-remain pending. Commands and error replies are covered by local integration tests
-and a Redis 8.10.2 differential test.
+snapshots, AOF replay and rewrite, ReRu-to-ReRu replication, and Redis RDB files
+and DUMP payloads in both directions. Commands and error replies are covered by
+local integration tests and a Redis 8.10.2 differential test.
 `SINTERCARD` supports multiple keys and `LIMIT`. `SPOP` and `SRANDMEMBER` use a
 randomized member order; a count above the set size returns the whole set, while
 repeating negative counts are capped at one million elements to bound
@@ -253,8 +301,10 @@ bounded writes under noeviction and volatile policies copy it for rollback.
 These paths need further performance work. `INFO memory` reports the logical
 estimate as `used_memory` and `reru_estimated_dataset_bytes`; `INFO stats`
 reports `evicted_keys`. Additional supported fields are described below.
-`CONFIG GET/SET` supports the two memory settings and `maxclients`; runtime changes are not
-saved to a config file.
+`CONFIG GET/SET` supports the two memory settings, `maxclients`, and
+`timeout`; runtime changes are not saved to a config file. `timeout` is an
+unsigned number of seconds, defaults to `0` (disabled), and applies to
+connections that are already open.
 
 ### Background expiry and connection limits
 
@@ -265,7 +315,8 @@ replication serialization are outside this time budget and can take longer.
 Busy commands can delay expiry. TTL changes replace the previous index entry;
 PERSIST, replacement, deletion and eviction remove it. Startup rebuilds the index.
 Deletion invalidates WATCH and follows the normal AOF/snapshot/replication path.
-Replicas receive primary deletions and do not run an independent expiry worker.
+Replicas receive primary deletions; their expiry worker idles and keeps no index.
+Promotion rebuilds the index from the current dataset, and demotion clears it.
 This differs from Redis's sampled active-expiry algorithm.
 
 `INFO memory` exposes `reru_retained_keys` (including expired entries not yet
@@ -284,6 +335,39 @@ order. `usec` normally excludes waiting for the command gate and persistence, bu
 includes both for a non-blocking `XREAD` or `XREADGROUP`. Outside
 `MULTI`, commands that can block (`BLPOP`, `XREAD BLOCK`, and similar) add no
 `usec`, because ReRu does not separate their execution time from their wait.
+`INFO server` is the first section in the default report, `INFO all` and
+`INFO everything`. It reports `reru_version` (the same project version as
+`HELLO`), `redis_mode` (standalone or cluster), `os` (the platform name
+without the kernel release), `arch_bits`, `process_id`, `tcp_port` (the
+bound listener port), and monotonic uptime as `uptime_in_seconds` and
+`uptime_in_days`. Other Redis server fields are omitted, including
+`redis_version`, Redis build and run IDs, event loop and I/O thread details,
+process supervision, server time, execution paths, and listener descriptors.
+See [INFO](https://redis.io/docs/latest/commands/info/).
+
+`INFO latencystats` reports
+`latency_percentiles_usec_<name>:p50=...,p99=...,p99.9=...` and is also left out
+of the default report.
+[`LATENCY HISTOGRAM`](https://redis.io/docs/latest/commands/latency-histogram/)
+gives the number of calls up to each bound in microseconds, for all commands or
+for the named ones, and lists a bound only where that number goes up. A container
+name such as `config` stands for its subcommands, and a name that is unknown or
+has no data is left out. Both read one histogram per command, filled with the
+times that `usec` adds up. Buckets and bounds are those of Redis 8.10.2: 128
+buckets for each power of two of nanoseconds, and a call over one second counts
+as one second. The 3,055 counters of a command take 24,440 bytes. They are
+allocated when it first runs, and `CONFIG RESETSTAT` clears them. The differences
+from Redis are:
+
+- Without names, and for a container, `LATENCY HISTOGRAM` sorts by name. Redis
+  uses the order of its hash table.
+- Outside `MULTI`, commands that can block are missing from both reports, for the
+  same reason that they add no `usec`.
+- A call under one microsecond keeps its nanoseconds, for example `0.401`. Redis
+  counts whole microseconds and shows it as `0.001`.
+- Tracking is always on and the percentiles are fixed. `latency-tracking` and
+  `latency-tracking-info-percentiles` are not `CONFIG` parameters.
+
 `INFO keyspace` reports database 0 in Redis 8.10.2's
 `db0:keys=...,expires=...,avg_ttl=...,subexpiry=...` format and omits the row
 when empty. It excludes expired keys and hashes whose fields have all expired,
@@ -307,6 +391,11 @@ until capacity becomes available. `INFO clients` reports `connected_clients`
 and `maxclients`; `INFO stats` adds `total_connections_received` and
 `rejected_connections`. Thread creation failures are logged. These limits do not
 bound transaction queues, Pub/Sub buffers, aggregate request memory or RSS.
+When `timeout` is nonzero, a periodic idle-client check closes connections that
+have sent no command for the configured interval and releases their client
+slots. Active commands, blocked clients, Pub/Sub subscribers, and replica links
+are exempt. This follows Redis's
+[`timeout` client setting](https://redis.io/docs/latest/develop/reference/clients/).
 
 List counts are validated the way Redis validates them: an unusable count for
 `LPOP` or `RPOP`, and an unusable `RANK`, `COUNT` or `MAXLEN` for `LPOS`, return
@@ -329,11 +418,14 @@ their millisecond part.
 `COPY` supports same-database copy and `REPLACE`; `DB` selection is pending.
 Copying a key onto itself returns `ERR source and destination objects are the
 same`.
-`FLUSHDB` and `FLUSHALL` both clear ReRu's only database. `ASYNC` is accepted
-but deletion is currently synchronous; flush invalidates WATCH and is persisted
-through ReRu snapshots/AOF.
-`UNLINK` removes keys immediately but frees memory synchronously, unlike
-Redis's background reclamation. `DBSIZE` counts unexpired keys; the separate
+`FLUSHDB` and `FLUSHALL` both clear ReRu's only database. Flush invalidates
+WATCH and is persisted through ReRu snapshots/AOF. `UNLINK` and the `ASYNC` mode
+of flush remove keys immediately and free the values on a background thread.
+All values from one command or transaction are freed together. The client frees
+them itself, after other clients can run again, if they are all strings removed
+by `UNLINK` or if the thread's queue is full. `ASYNC` still
+visits every key name before it returns. `DEL`, and flush with `SYNC` or no
+option, free memory before they return. `DBSIZE` counts unexpired keys; the separate
 expiry worker reclaims idle keys. `TOUCH` updates the in-memory access order and frequency.
 `KEYS` and `SCAN` exclude expired keys. Keyspace `SCAN` uses an opaque decimal
 cursor over a shared index. `COUNT` limits the number of candidates examined
@@ -360,7 +452,7 @@ order. A negative `LIMIT` offset selects nothing and a negative count means all,
 both as in Redis. Score bounds report `ERR min or max is not a float`, and an
 empty bound reads as zero; `ZADD` and `ZINCRBY` still reject an empty or
 unparsable score with `ERR value is not a valid float`. Hex-float literals such
-as `0x1`, which Redis accepts through `strtod`, are rejected everywhere.
+as `0x1`, which Redis accepts through `strtod`, are rejected by these commands.
 Lex ranges use the score-ordered index and should be used with equal scores,
 the ordering condition documented by Redis. Score replies follow Redis's
 `fpconv_dtoa` rules: a value that fits exactly in half the `i64` range prints as
@@ -398,6 +490,15 @@ cannot be mixed in one set. `VEMB` returns reconstructed values or `RAW`
 representation; `VSIM ... TRUTH` scans every member and supports `COUNT` and
 `WITHSCORES`. Empty sets disappear when their last member is removed.
 
+`VSETATTR` stores one attribute per member, and `VGETATTR` returns it, or nil if
+the member has none. As in Redis 8.10.2, the text is kept exactly as sent, with
+no check that it is valid JSON. An empty string removes it, `VADD` on an existing
+member keeps it, and `VREM` drops it. `VSETATTR` fails a `WATCH` on its key even
+when nothing changes. Unlike in Redis, a `WRONGTYPE` error leaves the `WATCH`
+alone, and under `noeviction` an attribute that does not fit into `maxmemory` is
+refused with `OOM`. Searches cannot use attributes yet: `SETATTR`, `WITHATTRIBS`
+and `FILTER` are among the missing options below.
+
 The exact-search milestone does not implement HNSW approximate search,
 `REDUCE`, `BIN`, `CAS`, `EF`, `M`, `SETATTR`, `WITHATTRIBS`, `FILTER`, `FILTER-EF`,
 `EPSILON`, or `NOTHREAD`; those options return explicit errors. Numerical
@@ -405,13 +506,17 @@ rounding and Q8 scores can differ slightly from Redis 8.10.2. A vector value
 participates in key expiry, `DEL`/`COPY`, WATCH/MULTI, maxmemory accounting,
 ReRu snapshots/AOF and ReRu replication. Snapshot tag 10 stores dimensions,
 Q8/F32 mode, binary member names and little-endian FP32 input components;
-the decoder rejects malformed, duplicate and non-finite entries. Redis RDB
-`SAVE`, `BGSAVE` and `DUMP` reject vector sets explicitly. Redis RDB vector-set
-import and `RESTORE` remain unsupported.
+the decoder rejects malformed, duplicate and non-finite entries. A set with at
+least one attribute uses tag 12, which adds the length-prefixed attribute after
+each vector. New builds read both tags; older builds cannot read tag 12.
+Redis RDB `SAVE`, `BGSAVE` and `DUMP` reject vector sets explicitly. Redis RDB
+vector-set import and `RESTORE` remain unsupported.
 
 Behavior references: [vector sets](https://redis.io/docs/latest/develop/data-types/vector-sets/),
 [VADD](https://redis.io/docs/latest/commands/vadd/),
-[VEMB](https://redis.io/docs/latest/commands/vemb/), and
+[VEMB](https://redis.io/docs/latest/commands/vemb/),
+[VSETATTR](https://redis.io/docs/latest/commands/vsetattr/),
+[VGETATTR](https://redis.io/docs/latest/commands/vgetattr/), and
 [VSIM](https://redis.io/docs/latest/commands/vsim/).
 
 ## HyperLogLog
@@ -484,8 +589,8 @@ subcommand arity errors name the command or `parent|subcommand`, and unknown
 subcommands are reported. A few stream keyword comparisons remain exact rather
 than C-string (`XADD`/`XTRIM`/`XGROUP`/`XAUTOCLAIM` options with a NUL suffix),
 `XAUTOCLAIM`'s start ID, `XGROUP SETID`, and `XREAD` IDs do not accept `+`/`-`,
-`XGROUP DESTROY` on a missing key replies 0, and `ENTRIESREAD` uses the generic
-integer error and its reporting differs from Redis. `XREAD`, `XREADGROUP`, and
+and `ENTRIESREAD` uses the generic integer error and its reporting differs from
+Redis. `XREAD`, `XREADGROUP`, and
 `XTRIM` return the argument-count error only below their declared arity, and bad
 options return `ERR syntax error`, as covered by `tests/arity_and_syntax.rs`.
 `XAUTOCLAIM` implements bounded scanning
@@ -540,13 +645,21 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   from a worker thread. A unique temporary file is synced and renamed over the
   destination only after complete encoding. `LASTSAVE` and `INFO persistence`
   report successful save time, in-progress state and last save status.
-- The RDB codec writes version 10 and accepts headers 6 through 15 only for
-  supported encodings: plain strings/lists/sets/hashes/binary-score sorted sets,
-  integer and LZF strings, intsets, hash/zset/set listpacks, and quicklist2
+- The RDB codec writes version 10, or 12 for hash field TTLs, and accepts
+  headers 6 through 15 only for supported encodings: plain
+  strings/lists/sets/hashes/binary-score sorted sets, integer and LZF strings,
+  intsets, hash/zset/set listpacks, hashes with field TTLs, and quicklist2
   lists. CRC64 is verified (zero file checksums are allowed by the format).
   Geo data and bitmaps round-trip through their underlying zsets and strings.
   Expiry is stored as an absolute timestamp; expired keys are omitted on load.
-- RDB streams, zipmaps/ziplists/old quicklists, textual-score zsets, field TTL,
+- Hashes with field TTLs are read from both Redis encodings (types 24 and 25)
+  and written as type 24 at any size. Redis picks its own encoding again when it
+  loads them. Such a file or DUMP payload has version 12 and needs Redis 7.4 or
+  newer; all others keep version 10. Expired fields are neither written nor
+  loaded, and a hash that has no other fields is left out. Field times above the
+  46-bit limit of `HPEXPIREAT` are refused, although Redis accepts up to 48 bits
+  in a payload.
+- RDB streams, zipmaps/ziplists/old quicklists, textual-score zsets,
   modules, functions, newer specialized types, and nonzero databases are not
   supported. Loading these fails explicitly. Saving a dataset containing a
   stream fails without replacing the existing file. Header acceptance does not
@@ -572,7 +685,8 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   command response. This is a simple single-file AOF subset; it does not
   implement Redis 7 multipart AOF manifests, automatic rewrite thresholds, configurable
   fsync policy, or arbitrary external AOF import. It cannot be combined with
-  `--snapshot` or `--replicaof` yet. Without manual compaction, files grow with writes.
+  `--snapshot`, `--replicaof` or a runtime `REPLICAOF host port` yet. Without
+  manual compaction, files grow with writes.
 - Optional `--replicaof HOST PORT` provides read-only ReRu replicas. Each
   connection starts with a full snapshot. Subsequent frames contain only keys
   changed by the command or transaction, with deletions represented by absent
@@ -589,6 +703,69 @@ Behavior references: [XREADGROUP](https://redis.io/docs/latest/commands/xreadgro
   acknowledgments, WAIT and failover are not implemented.
 - Persistence errors do not roll back the in-memory command. Disk failure
   recovery and configurable durability policy need further work.
+
+### Runtime role changes (`REPLICAOF`)
+
+[`REPLICAOF`](https://redis.io/docs/latest/commands/replicaof/) switches a
+running server between the primary and replica roles. The upstream must be a
+ReRu server; the replication protocol is ReRu's own. Arity, port and cluster
+errors, the same-target reply and the client effects below were compared with
+Redis 8.10.2. `tests/replicaof.rs` covers ReRu's behavior.
+
+| Request | Reply |
+| --- | --- |
+| `REPLICAOF NO ONE`, on a replica or a primary | `+OK` |
+| `REPLICAOF host port`, new target | `+OK` |
+| `REPLICAOF host port`, current target (host compared without case) | `+OK Already connected to specified master` |
+| Wrong argument count | `ERR wrong number of arguments for 'replicaof' command` |
+| Port not a plain integer from 0 to 65535 | `ERR Invalid master port` |
+| Host that is not UTF-8 | `ERR Invalid master host` |
+| Any form in Cluster mode | `ERR REPLICAOF not allowed in cluster mode.` |
+| `host port` with `--appendonly` | `ERR REPLICAOF is not supported with --appendonly` |
+
+A rejected or repeated request changes nothing: not the dataset, the link to
+the primary, downstream links or blocked clients. `REPLICAOF` is never
+replicated or appended to the AOF.
+
+- **Timing.** The role changes before the reply. `OK` does not mean the primary
+  was reached: DNS, connecting and syncing happen in the background, with a
+  200 ms retry delay.
+- **Promotion** stops following and keeps the dataset and TTLs. Frames still in
+  flight from the old primary, including a full sync, are never applied, also
+  after retargeting A to B and back to A. Active expiry resumes.
+- **Following** rejects writes at once. The old data stays readable until a
+  complete, valid full sync replaces it; a failed or truncated sync leaves it
+  alone. Local expiry deletion by the worker stops.
+- **Blocked writers** (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`,
+  `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREADGROUP`) receive
+  `READONLY You can't write against a read only replica.` on demotion. A blocked
+  `XREAD` keeps waiting.
+- **Transactions.** A queued write makes `EXEC` abort with `EXECABORT` if the
+  server has become a replica. A write queued after a `REPLICAOF host port` in
+  the same transaction gets a `READONLY` error in the `EXEC` reply.
+- **WATCH.** A role change alone does not invalidate watches. Installing a full
+  sync invalidates all of them, including those on keys that disappeared.
+- **Downstream replicas.** ReRu has no chained replication. Demotion closes
+  every downstream link and `REPLSYNC` is refused while following. Downstream
+  replicas keep their data, retry, and take a fresh full sync after promotion.
+- **Authentication.** A server started with `--replicaof` and `--masterauth`
+  keeps that password and sends it to every later target, also after
+  `REPLICAOF NO ONE`. A server started without `--replicaof` cannot set one, so
+  it cannot follow a password-protected primary.
+- **Snapshot and RDB modes.** With `--snapshot`, a full sync is saved before it
+  replaces the dataset. In RDB mode, `SAVE` and `BGSAVE` write whatever the
+  server holds.
+
+Differences from Redis 8.10.2:
+
+- Redis sends blocked clients, `XREAD` included,
+  `UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)`.
+- Redis runs writes queued after a `REPLICAOF` in the same transaction.
+- Redis supports chained replicas. It also disconnects them when the role
+  changes, but lets them resync while the server is still a replica.
+- Redis accepts AOF with replication, and any bytes as a host name.
+- `SLAVEOF`, `REPLICAOF` inside scripts and `INFO replication` are not
+  implemented.
 
 ### AOF compaction
 
@@ -779,7 +956,9 @@ Cache lifecycle tests check idle reclamation across multiple batches, reschedule
 and cancelled TTLs, OOM rollback, WATCH invalidation, restart index rebuilding,
 AOF/snapshot deletion and replica propagation. Client-limit tests check rejection,
 QUIT/disconnect/malformed-request cleanup, atomic configuration validation, and
-lowering/raising limits without dropping existing clients.
+lowering/raising limits without dropping existing clients, timeout configuration
+and validation, idle slot reclamation, active clients, and blocked/subscriber/
+replica exemptions.
 AOF rewrite tests cover log compaction, all supported types, binary values,
 expiry and stream ID preservation, writes/transactions/flush during rewriting,
 restart, exact appended-tail copying, failed replacement, command validation,
@@ -812,11 +991,13 @@ Without the environment variable, that test skips its comparisons. The pinned
 8.10.2 release and a much broader behavior corpus still need verification.
 
 RDB integration tests cover save/restart, background saving, binary data,
-TTL, invalid checksums, failed replacement, WATCH, transactions, OOM rollback,
-and AOF restart. With `RERU_REDIS_REFERENCE_PORT` set, the RDB suite exchanges
+key and field TTL, damaged payloads, invalid checksums, failed replacement,
+WATCH, transactions, OOM rollback, and AOF restart. With
+`RERU_REDIS_REFERENCE_PORT` set, the RDB suite exchanges
 DUMP payloads with Redis 7.0.15, including compressed and integer strings,
-quicklist2, intset, hash listpack and sorted-set listpack encodings. Without
-that variable, this reference-dependent test also skips comparisons.
+quicklist2, intset, hash listpack and sorted-set listpack encodings. Hashes with
+field TTLs need Redis 7.4 or newer and are compared with 8.10.2. Without
+that variable, these reference-dependent tests also skip comparisons.
 `scripts/test_rdb_interop.py` additionally creates dedicated temporary servers,
 exchanges complete RDB files in both directions, and runs `redis-check-rdb`.
 Run instructions are in [interoperability testing](INTEROP_TESTING.md).
@@ -852,6 +1033,19 @@ authentication to the peer, arbitrary hosts, and Redis wire-compatible
 `MIGRATE` are outside this milestone. Ownership changes must be applied on both
 nodes after transferring all keys in the slot.
 
+`CLUSTER COUNTKEYSINSLOT slot` and `CLUSTER GETKEYSINSLOT slot count` report the
+keys this node stores for a slot, so an operator can list a slot's keys in
+batches, `MIGRATE` each one, and then assign the slot. An importing node
+includes keys written to it with `ASKING`. `GETKEYSINSLOT` returns at most
+`count` binary-safe keys in an unspecified order. Both skip keys whose expiry has
+passed. Redis 8.10.2 still reports such a key until it is deleted, which happens
+when a client reads it or Redis's background expiry removes it, so the two can
+differ for that short time. Both scan the node's keyspace, so they take time
+proportional to the number of keys on the node, where Redis keeps a per-slot
+index. In cluster mode, errors and arity match Redis 8.10.2. In standalone mode
+they give the Cluster-disabled error like the other `CLUSTER` subcommands, even
+with the wrong number of arguments, where Redis reports the argument count first.
+
 This is **not full Redis Cluster**: nodes do not exchange topology, detect
 failures, elect a new primary, or perform automatic resharding. Cluster
 replicas and multiple logical databases are unsupported.
@@ -866,7 +1060,9 @@ Behavior references: [cluster specification](https://redis.io/docs/latest/operat
 [CLUSTER KEYSLOT](https://redis.io/docs/latest/commands/cluster-keyslot/),
 [CLUSTER SHARDS](https://redis.io/docs/latest/commands/cluster-shards/), and
 [CLUSTER SLOTS](https://redis.io/docs/latest/commands/cluster-slots/),
-[CLUSTER SETSLOT](https://redis.io/docs/latest/commands/cluster-setslot/), and
+[CLUSTER SETSLOT](https://redis.io/docs/latest/commands/cluster-setslot/),
+[CLUSTER COUNTKEYSINSLOT](https://redis.io/docs/latest/commands/cluster-countkeysinslot/),
+[CLUSTER GETKEYSINSLOT](https://redis.io/docs/latest/commands/cluster-getkeysinslot/), and
 [MIGRATE](https://redis.io/docs/latest/commands/migrate/).
 
 ## Remaining major work
@@ -875,8 +1071,7 @@ Additional sorted-set and bitmap commands, geo indexing, newer stream features,
 sharded Pub/Sub, scripting, broader command options, full Redis RDB/AOF, PSYNC,
 multi-user ACLs, TLS, RESP3, dynamic cluster/failover, Redis-exact eviction internals, bounded resource usage and performance engineering
 remain.
-Redis RDB hash-field expiry and broader hash, list and set command options are
-also pending.
+Broader hash, list and set command options are also pending.
 
 Behavior references: [HSET](https://redis.io/docs/latest/commands/hset/),
 [HINCRBY](https://redis.io/docs/latest/commands/hincrby/),

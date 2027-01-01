@@ -54,11 +54,14 @@ const COMMANDS: &[&str] = &[
     "client|setinfo",
     "client|setname",
     "client|unblock",
+    "cluster|countkeysinslot",
+    "cluster|getkeysinslot",
     "cluster|keyslot",
     "cluster|setslot",
     "cluster|shards",
     "cluster|slots",
     "config|get",
+    "config|help",
     "config|resetstat",
     "config|set",
     "copy",
@@ -128,6 +131,7 @@ const COMMANDS: &[&str] = &[
     "info",
     "keys",
     "lastsave",
+    "latency|histogram",
     "latency|history",
     "latency|latest",
     "latency|reset",
@@ -162,6 +166,7 @@ const COMMANDS: &[&str] = &[
     "psetex",
     "publish",
     "pubsub",
+    "pubsub|help",
     "punsubscribe",
     "pexpire",
     "pexpireat",
@@ -173,6 +178,7 @@ const COMMANDS: &[&str] = &[
     "reset",
     "rename",
     "renamenx",
+    "replicaof",
     "restore",
     "rpop",
     "rpoplpush",
@@ -201,6 +207,8 @@ const COMMANDS: &[&str] = &[
     "smembers",
     "smismember",
     "smove",
+    "sort",
+    "sort_ro",
     "spop",
     "srandmember",
     "srem",
@@ -222,7 +230,9 @@ const COMMANDS: &[&str] = &[
     "vcard",
     "vdim",
     "vemb",
+    "vgetattr",
     "vrem",
+    "vsetattr",
     "vsim",
     "watch",
     "xack",
@@ -296,7 +306,8 @@ fn metadata(name: &str) -> Metadata {
         "bgrewriteaof" | "lastsave" | "dbsize" | "randomkey" | "multi" | "exec" | "discard"
         | "unwatch" | "save" | "time" | "reset" => 1,
         "cluster|shards" | "cluster|slots" => 2,
-        "cluster|keyslot" => 3,
+        "cluster|keyslot" | "cluster|countkeysinslot" => 3,
+        "cluster|getkeysinslot" => 4,
         "cluster|setslot" => -4,
         "asking" => 1,
         "migrate" => -6,
@@ -306,7 +317,8 @@ fn metadata(name: &str) -> Metadata {
         | "ttl" | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
         | "keys" => 2,
         "vcard" | "vdim" => 2,
-        "vrem" => 3,
+        "vrem" | "vgetattr" => 3,
+        "vsetattr" => 4,
         "vemb" => -3,
         "vadd" => -5,
         "vsim" => -4,
@@ -315,7 +327,7 @@ fn metadata(name: &str) -> Metadata {
         | "rpoplpush" | "rename" | "renamenx" | "lindex" | "hexists" | "object|encoding"
         | "object|refcount" => 3,
         "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hgetex" | "hgetdel" => -5,
-        "config|resetstat" => 2,
+        "config|help" | "pubsub|help" | "config|resetstat" => 2,
         "client|setinfo" | "hincrby" | "hincrbyfloat" | "hsetnx" | "smove" | "lset" | "lrem"
         | "zcount" | "zlexcount" | "zremrangebyrank" | "zremrangebyscore" | "zremrangebylex" => 4,
         "linsert" | "lmove" | "xgroup|createconsumer" | "xgroup|delconsumer" => 5,
@@ -325,7 +337,7 @@ fn metadata(name: &str) -> Metadata {
         "restore" => -4,
         "zincrby" => 4,
         "client" | "config" | "acl" | "xgroup" | "xinfo" | "cluster" | "latency"
-        | "latency|reset" | "object" | "memory" | "slowlog" => -2,
+        | "latency|histogram" | "latency|reset" | "object" | "memory" | "slowlog" => -2,
         "client|unblock" => -3,
         "slowlog|get" => -2,
         "slowlog|len" | "slowlog|reset" => 2,
@@ -335,7 +347,8 @@ fn metadata(name: &str) -> Metadata {
         "auth" | "pubsub" | "client|list" | "getex" | "lpop" | "rpop" | "hrandfield" | "spop"
         | "srandmember" | "zpopmin" | "zpopmax" | "pfadd" | "pfcount" | "pfmerge" | "scan"
         | "touch" | "mget" | "del" | "unlink" | "exists" | "watch" | "sunion" | "sinter"
-        | "sdiff" | "bitcount" | "bitfield" | "bitfield_ro" | "command|info" => -2,
+        | "sdiff" | "sort" | "sort_ro" | "bitcount" | "bitfield" | "bitfield_ro"
+        | "command|info" => -2,
         "set" | "mset" | "msetnx" | "lcs" | "client|kill" => -3,
         "setex" | "psetex" | "setrange" | "setbit" | "xgroup|destroy" => 4,
         "hset" | "hmset" | "zadd" => -4,
@@ -377,11 +390,13 @@ fn metadata(name: &str) -> Metadata {
         "publish" => 3,
         "getbit" => 3,
         "llen" => 2,
+        "replicaof" => 3,
         _ => crate::arrays::arity(name.as_bytes())
             .unwrap_or_else(|| panic!("missing command arity metadata: {name}")),
     };
 
     let (first_key, last_key, key_step) = match name {
+        "cluster|countkeysinslot" | "cluster|getkeysinslot" => (0, 0, 0),
         "command" | "command|count" | "command|info" | "acl" | "acl|whoami" | "auth" | "asking"
         | "cluster|setslot" | "cluster" | "cluster|keyslot" | "cluster|shards"
         | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client" | "client|help"
@@ -390,12 +405,13 @@ fn metadata(name: &str) -> Metadata {
         | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo"
         | "exec" | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi"
         | "object" | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit"
-        | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
-        | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
-        | "latency|latest" | "latency|reset" | "slowlog" | "slowlog|get" | "slowlog|len"
-        | "slowlog|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop" | "bzmpop"
-        | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff" | "zinter"
-        | "zunion" | "memory" | "xgroup|help" | "xinfo|help" => (0, 0, 0),
+        | "randomkey" | "replicaof" | "reset" | "save" | "scan" | "select" | "subscribe"
+        | "time" | "unwatch" | "unsubscribe" | "xread" | "xreadgroup" | "latency"
+        | "latency|history" | "latency|latest" | "latency|reset" | "slowlog" | "slowlog|get"
+        | "slowlog|len" | "slowlog|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop"
+        | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff"
+        | "zinter" | "zunion" | "memory" | "config|help" | "pubsub|help" | "xgroup|help"
+        | "xinfo|help" | "latency|histogram" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "lmovem" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),
@@ -592,7 +608,7 @@ pub(crate) fn violates_declared_arity(command: &[Vec<u8>]) -> bool {
         return false;
     };
     let arity = match name {
-        // PUBSUB subcommands have no metadata entry of their own.
+        // These PUBSUB subcommands have no metadata entry of their own.
         "pubsub|numpat" => 2,
         "pubsub|channels" | "pubsub|numsub" => -2,
         name => metadata(name).arity,
@@ -632,10 +648,13 @@ pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
         // The migration handler validates slot ownership and returns NOKEY
         // when the source lacks the key, even while the slot is migrating.
         "migrate" => return Some(Vec::new()),
-        "georadius" | "georadiusbymember" => {
+        "georadius" | "georadiusbymember" | "sort" => {
             command.get(1)?;
             let mut indices = vec![1];
-            indices.extend(crate::geo::store_key_index(command));
+            indices.extend(
+                crate::geo::store_key_index(command)
+                    .or_else(|| crate::sort::store_key_index(command)),
+            );
             return Some(indices);
         }
         "lmpop" | "zmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zunion"
@@ -813,6 +832,8 @@ mod tests {
             ("renamenx", (3, 1, 2, 1)),
             ("copy", (-3, 1, 2, 1)),
             ("smove", (4, 1, 2, 1)),
+            ("sort", (-2, 1, 1, 1)),
+            ("sort_ro", (-2, 1, 1, 1)),
             ("zrangestore", (-5, 1, 2, 1)),
             ("dbsize", (1, 0, 0, 0)),
             ("randomkey", (1, 0, 0, 0)),
@@ -820,6 +841,7 @@ mod tests {
             ("lcs", (-3, 1, 2, 1)),
             ("memory", (-2, 0, 0, 0)),
             ("memory|usage", (-3, 2, 2, 1)),
+            ("latency|histogram", (-2, 0, 0, 0)),
         ] {
             let actual = metadata(name);
             assert_eq!(
@@ -851,5 +873,17 @@ mod tests {
         check(&[b"MEMORY", b"USAGE", b"key", b"SAMPLES", b"5"], &[2]);
         check(&[b"CLUSTER", b"KEYSLOT", b"a"], &[]);
         check(&[b"LCS", b"a", b"b", b"IDX", b"WITHMATCHLEN"], &[1, 2]);
+        check(&[b"SORT", b"STORE", b"DESC"], &[1]);
+        check(
+            &[b"SORT", b"a", b"STORE", b"b", b"ALPHA", b"STORE", b"c"],
+            &[1, 6],
+        );
+        check(
+            &[b"SORT", b"a", b"LIMIT", b"STORE", b"x", b"STORE", b"b"],
+            &[1, 6],
+        );
+        check(&[b"SORT", b"a", b"GET", b"STORE", b"STORE", b"b"], &[1, 5]);
+        check(&[b"SORT", b"a", b"STORE"], &[1]);
+        check(&[b"SORT_RO", b"a", b"STORE", b"b"], &[1]);
     }
 }

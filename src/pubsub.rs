@@ -653,7 +653,11 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         Some(match command.get(1).map(Vec::as_slice) {
             Some(sub) if sub.eq_ignore_ascii_case(b"CHANNELS") => command.len() <= 3,
             Some(sub) if sub.eq_ignore_ascii_case(b"NUMSUB") => true,
-            Some(sub) if sub.eq_ignore_ascii_case(b"NUMPAT") => command.len() == 2,
+            Some(sub)
+                if sub.eq_ignore_ascii_case(b"NUMPAT") || sub.eq_ignore_ascii_case(b"HELP") =>
+            {
+                command.len() == 2
+            }
             _ => false,
         })
     } else {
@@ -673,10 +677,26 @@ pub fn execute(command: &[Vec<u8>], hub: &Hub) -> Option<Vec<u8>> {
     if !name.eq_ignore_ascii_case(b"PUBSUB") {
         return None;
     }
+    let help = command
+        .get(1)
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(b"HELP"));
     if valid_arity(command) != Some(true) {
+        if help {
+            return Some(protocol::error(
+                "wrong number of arguments for 'pubsub|help' command",
+            ));
+        }
         return Some(protocol::error(
             "wrong number of arguments for 'pubsub' command",
         ));
+    }
+    if help {
+        return Some(protocol::help(&[
+            "PUBSUB HELP",
+            "PUBSUB CHANNELS [pattern]",
+            "PUBSUB NUMPAT",
+            "PUBSUB NUMSUB [channel ...]",
+        ]));
     }
     let sub = &command[1];
     Some(if sub.eq_ignore_ascii_case(b"CHANNELS") {

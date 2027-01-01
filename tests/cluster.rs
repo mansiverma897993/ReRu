@@ -116,6 +116,90 @@ fn legacy_geo_store_routes_source_and_destination_keys() {
     assert_eq!(c.call(&[b"ZCARD", b"{bar}out"]), integer(1));
 }
 
+#[test]
+fn sort_store_routes_source_and_destination_keys() {
+    let (a, _b) = pair();
+    let mut c = Client::new(&a);
+    assert_eq!(
+        c.call(&[b"RPUSH", b"{bar}list", b"2", b"1", b"3"]),
+        integer(3)
+    );
+    let mut query: Vec<&[u8]> = vec![b"SORT", b"{bar}list", b"DESC", b"STORE", b"{foo}out"];
+    assert_eq!(
+        c.call(&query),
+        Reply::Error(b"CROSSSLOT Keys in request don't hash to the same slot".to_vec())
+    );
+    *query.last_mut().unwrap() = b"{bar}out";
+    assert_eq!(c.call(&query), integer(3));
+    assert_eq!(
+        c.call(&[b"LINDEX", b"{bar}out", b"0"]),
+        Reply::Bulk(Some(b"3".to_vec()))
+    );
+    for name in [b"SORT".as_slice(), b"SORT_RO"] {
+        assert!(
+            matches!(c.call(&[name, b"{foo}list"]), Reply::Error(message) if message.starts_with(b"MOVED "))
+        );
+    }
+}
+
+#[test]
+fn sort_patterns_have_to_stay_in_the_slot_of_the_key() {
+    let (a, _b) = pair();
+    let mut c = Client::new(&a);
+    assert_eq!(c.call(&[b"RPUSH", b"{bar}list", b"1", b"2"]), integer(2));
+    assert_eq!(
+        c.call(&[b"MSET", b"{bar}w_1", b"4", b"{bar}w_2", b"3"]),
+        ok()
+    );
+    let denied = |option: &str| {
+        Reply::Error(
+            format!(
+                "ERR {option} option of SORT denied in Cluster mode when keys formed by the \
+                 pattern may be in different slots."
+            )
+            .into_bytes(),
+        )
+    };
+    let values = |values: &[&str]| {
+        let bulk = |value: &&str| Reply::Bulk(Some(value.as_bytes().to_vec()));
+        array(values.iter().map(bulk).collect())
+    };
+    for name in [b"SORT".as_slice(), b"SORT_RO"] {
+        let mut sort = |options: &[&[u8]]| c.call(&[&[name, b"{bar}list"], options].concat());
+        // Only a complete hash tag in front of the `*` keeps all keys together.
+        for pattern in [
+            b"w_*".as_slice(),
+            b"bar*",
+            b"*{bar}",
+            b"{bar*}",
+            b"{bar*",
+            b"{}{bar}*",
+            b"{foo}{bar}*",
+            b"w_*->{bar}",
+        ] {
+            assert_eq!(sort(&[b"BY", pattern]), denied("BY"), "{pattern:?}");
+            assert_eq!(sort(&[b"GET", pattern]), denied("GET"), "{pattern:?}");
+        }
+        assert_eq!(sort(&[b"BY", b"{bar}w_*"]), values(&["2", "1"]));
+        assert_eq!(sort(&[b"GET", b"{bar}w_*"]), values(&["4", "3"]));
+        assert_eq!(sort(&[b"DESC", b"GET", b"#"]), values(&["2", "1"]));
+        // Without a `*` nothing is looked up. BY takes any such pattern, but
+        // GET still wants the slot of the key.
+        assert_eq!(sort(&[b"BY", b"nosort"]), values(&["1", "2"]));
+        assert_eq!(sort(&[b"GET", b"plain"]), denied("GET"));
+        assert_eq!(
+            sort(&[b"GET", b"plain{bar}"]),
+            array(vec![Reply::Bulk(None), Reply::Bulk(None)])
+        );
+        // Options are read from left to right, and the first error counts.
+        assert_eq!(sort(&[b"BY", b"w_*", b"NOPE"]), denied("BY"));
+        assert_eq!(
+            sort(&[b"NOPE", b"BY", b"w_*"]),
+            Reply::Error(b"ERR syntax error".to_vec())
+        );
+    }
+}
+
 const SECOND_ID: &str = "2222222222222222222222222222222222222222";
 
 /// Cluster nodes must know both ports before they start, so they cannot use
@@ -242,6 +326,14 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
         );
         assert_eq!(
             source.call(&[b"VADD", b"{bar}:vector", b"VALUES", b"2", b"1", b"0", b"m"]),
+            integer(1)
+        );
+        assert_eq!(
+            source.call(&[b"VADD", b"{bar}:attr", b"VALUES", b"2", b"1", b"0", b"m"]),
+            integer(1)
+        );
+        assert_eq!(
+            source.call(&[b"VSETATTR", b"{bar}:attr", b"m", b"{\"n\":1}\0"]),
             integer(1)
         );
         assert!(matches!(
@@ -469,6 +561,7 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
             b"{bar}:hash",
             b"{bar}:zset",
             b"{bar}:vector",
+            b"{bar}:attr",
             b"{bar}:stream",
         ] {
             assert_eq!(
@@ -550,6 +643,10 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
             dest.call(&[b"TYPE", b"{bar}:vector"]),
             Reply::Simple(b"vectorset".to_vec())
         );
+        assert_eq!(
+            dest.call(&[b"VGETATTR", b"{bar}:attr", b"m"]),
+            Reply::Bulk(Some(b"{\"n\":1}\0".to_vec()))
+        );
         assert_eq!(dest.call(&[b"XLEN", b"{bar}:stream"]), integer(1));
     }
     {
@@ -572,6 +669,10 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
         assert_eq!(
             dest.call(&[b"TYPE", b"{bar}:vector"]),
             Reply::Simple(b"vectorset".to_vec())
+        );
+        assert_eq!(
+            dest.call(&[b"VGETATTR", b"{bar}:attr", b"m"]),
+            Reply::Bulk(Some(b"{\"n\":1}\0".to_vec()))
         );
         assert_eq!(dest.call(&[b"XLEN", b"{bar}:stream"]), integer(1));
     }
@@ -874,5 +975,269 @@ fn commandstats_counts_redirects_as_rejected_calls() {
             "cmdstat_{name}:calls=0,usec=0,usec_per_call=0.00,rejected_calls=1,failed_calls=0\r\n"
         );
         assert!(report.contains(&row), "{report}");
+    }
+}
+
+/// Members of an array reply as a sorted list, because Redis leaves the order
+/// of `CLUSTER GETKEYSINSLOT` unspecified.
+fn sorted_bulks(reply: Reply) -> Vec<Vec<u8>> {
+    let Reply::Array(Some(items)) = reply else {
+        panic!("expected an array, got {reply:?}");
+    };
+    let mut keys: Vec<Vec<u8>> = items
+        .into_iter()
+        .map(|item| match item {
+            Reply::Bulk(Some(key)) => key,
+            other => panic!("expected a bulk string, got {other:?}"),
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn keys_in_slot_count_and_list_live_local_keys() {
+    let (a, b) = pair();
+    let mut owner = Client::new(&a);
+    let mut other = Client::new(&b);
+    // {bar} hashes to slot 5061, owned by the first node.
+    for command in [
+        &[b"CLUSTER".as_slice(), b"COUNTKEYSINSLOT", b"5061"][..],
+        &[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"10"],
+    ] {
+        let empty = if command.len() == 3 {
+            integer(0)
+        } else {
+            array(vec![])
+        };
+        assert_eq!(owner.call(command), empty, "empty slot: {command:?}");
+    }
+    let binary = b"{bar}\0\xff\n".as_slice();
+    for key in [b"{bar}a".as_slice(), b"{bar}b", binary] {
+        assert_eq!(owner.call(&[b"SET", key, b"v"]), ok());
+    }
+    assert_eq!(
+        owner.call(&[b"SET", b"{bar}ttl", b"v", b"PX", b"100000"]),
+        ok()
+    );
+    assert_eq!(owner.call(&[b"SET", b"{bar}gone", b"v", b"PX", b"1"]), ok());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // A key in another slot on the same node is not counted.
+    assert_eq!(owner.call(&[b"SET", b"{user1000}x", b"v"]), ok());
+
+    assert_eq!(
+        owner.call(&[b"CLUSTER", b"COUNTKEYSINSLOT", b"5061"]),
+        integer(4)
+    );
+    let mut expected = vec![
+        b"{bar}a".to_vec(),
+        b"{bar}b".to_vec(),
+        binary.to_vec(),
+        b"{bar}ttl".to_vec(),
+    ];
+    expected.sort();
+    assert_eq!(
+        sorted_bulks(owner.call(&[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"10"])),
+        expected
+    );
+    let first_two = sorted_bulks(owner.call(&[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"2"]));
+    assert_eq!(first_two.len(), 2);
+    assert!(first_two.iter().all(|key| expected.contains(key)));
+    assert_eq!(
+        owner.call(&[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"0"]),
+        array(vec![])
+    );
+    assert_eq!(
+        sorted_bulks(owner.call(&[
+            b"CLUSTER",
+            b"GETKEYSINSLOT",
+            b"5061",
+            b"9223372036854775807"
+        ])),
+        expected
+    );
+    // The node that does not own the slot stores none of its keys.
+    assert_eq!(
+        other.call(&[b"CLUSTER", b"COUNTKEYSINSLOT", b"5061"]),
+        integer(0)
+    );
+    assert_eq!(
+        other.call(&[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"10"]),
+        array(vec![])
+    );
+}
+
+#[test]
+fn keys_in_slot_reject_malformed_input_like_redis() {
+    let (a, _) = pair();
+    let mut client = Client::new(&a);
+    let not_integer = || Reply::Error(b"ERR value is not an integer or out of range".to_vec());
+    for (command, reply) in [
+        (
+            &[b"CLUSTER".as_slice(), b"COUNTKEYSINSLOT"][..],
+            Reply::Error(
+                b"ERR wrong number of arguments for 'cluster|countkeysinslot' command".to_vec(),
+            ),
+        ),
+        (
+            &[b"CLUSTER", b"COUNTKEYSINSLOT", b"1", b"2"],
+            Reply::Error(
+                b"ERR wrong number of arguments for 'cluster|countkeysinslot' command".to_vec(),
+            ),
+        ),
+        (&[b"CLUSTER", b"COUNTKEYSINSLOT", b"abc"], not_integer()),
+        (&[b"CLUSTER", b"COUNTKEYSINSLOT", b"01"], not_integer()),
+        (
+            &[b"CLUSTER", b"COUNTKEYSINSLOT", b"99999999999999999999"],
+            not_integer(),
+        ),
+        (
+            &[b"CLUSTER", b"COUNTKEYSINSLOT", b"-1"],
+            Reply::Error(b"ERR Invalid slot".to_vec()),
+        ),
+        (
+            &[b"CLUSTER", b"COUNTKEYSINSLOT", b"16384"],
+            Reply::Error(b"ERR Invalid slot".to_vec()),
+        ),
+        (
+            &[b"CLUSTER", b"GETKEYSINSLOT", b"1"],
+            Reply::Error(
+                b"ERR wrong number of arguments for 'cluster|getkeysinslot' command".to_vec(),
+            ),
+        ),
+        (
+            &[b"CLUSTER", b"GETKEYSINSLOT", b"1", b"1", b"x"],
+            Reply::Error(
+                b"ERR wrong number of arguments for 'cluster|getkeysinslot' command".to_vec(),
+            ),
+        ),
+        (&[b"CLUSTER", b"GETKEYSINSLOT", b"abc", b"1"], not_integer()),
+        (&[b"CLUSTER", b"GETKEYSINSLOT", b"1", b"abc"], not_integer()),
+        (
+            &[b"CLUSTER", b"GETKEYSINSLOT", b"1", b"-1"],
+            Reply::Error(b"ERR Invalid slot or number of keys".to_vec()),
+        ),
+        (
+            &[b"CLUSTER", b"GETKEYSINSLOT", b"16384", b"1"],
+            Reply::Error(b"ERR Invalid slot or number of keys".to_vec()),
+        ),
+        (
+            &[b"CLUSTER", b"GETKEYSINSLOT", b"-1", b"1"],
+            Reply::Error(b"ERR Invalid slot or number of keys".to_vec()),
+        ),
+        (&[b"cluster", b"countkeysinslot", b"100"], integer(0)),
+    ] {
+        assert_eq!(client.call(command), reply, "{command:?}");
+    }
+    let server = common::Server::start();
+    let mut standalone = Client::new(&server);
+    for command in [
+        &[b"CLUSTER".as_slice(), b"COUNTKEYSINSLOT", b"1"][..],
+        &[b"CLUSTER", b"GETKEYSINSLOT", b"1", b"1"],
+    ] {
+        assert_eq!(
+            standalone.call(command),
+            Reply::Error(b"ERR This instance has cluster support disabled".to_vec())
+        );
+    }
+}
+
+#[test]
+fn keys_in_slot_drive_a_whole_slot_migration() {
+    let first_state = common::temp_path("reru-keysinslot-first", ".state");
+    let second_state = common::temp_path("reru-keysinslot-second", ".state");
+    let (a, b) = configured_pair(
+        &["--cluster-state", first_state.to_str().unwrap()],
+        &["--cluster-state", second_state.to_str().unwrap()],
+    );
+    let mut source = Client::new(&a);
+    let mut target = Client::new(&b);
+    let keys = [
+        b"{bar}one".as_slice(),
+        b"{bar}two",
+        b"{bar}three",
+        b"{bar}\0binary",
+    ];
+    for key in keys {
+        assert_eq!(source.call(&[b"SET", key, b"v"]), ok());
+    }
+    assert_eq!(
+        target.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"IMPORTING",
+            FIRST_ID.as_bytes()
+        ]),
+        ok()
+    );
+    assert_eq!(
+        source.call(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            b"5061",
+            b"MIGRATING",
+            SECOND_ID.as_bytes()
+        ]),
+        ok()
+    );
+    // An importing node counts and lists keys written to it with ASKING.
+    assert_eq!(target.call(&[b"ASKING"]), ok());
+    assert_eq!(target.call(&[b"SET", b"{bar}new", b"v"]), ok());
+    assert_eq!(
+        target.call(&[b"CLUSTER", b"COUNTKEYSINSLOT", b"5061"]),
+        integer(1)
+    );
+    assert_eq!(
+        sorted_bulks(target.call(&[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"10"])),
+        vec![b"{bar}new".to_vec()]
+    );
+    // Move the slot in batches of two, as redis-cli --cluster reshard does.
+    let port = b.port.to_string();
+    loop {
+        let batch = sorted_bulks(source.call(&[b"CLUSTER", b"GETKEYSINSLOT", b"5061", b"2"]));
+        if batch.is_empty() {
+            break;
+        }
+        for key in batch {
+            assert_eq!(
+                source.call(&[
+                    b"MIGRATE",
+                    b"127.0.0.1",
+                    port.as_bytes(),
+                    &key,
+                    b"0",
+                    b"1000"
+                ]),
+                ok(),
+                "migrating {key:?}"
+            );
+        }
+    }
+    assert_eq!(
+        source.call(&[b"CLUSTER", b"COUNTKEYSINSLOT", b"5061"]),
+        integer(0)
+    );
+    assert_eq!(
+        target.call(&[b"CLUSTER", b"COUNTKEYSINSLOT", b"5061"]),
+        integer(5)
+    );
+    for node in [&mut source, &mut target] {
+        assert_eq!(
+            node.call(&[
+                b"CLUSTER",
+                b"SETSLOT",
+                b"5061",
+                b"NODE",
+                SECOND_ID.as_bytes()
+            ]),
+            ok()
+        );
+    }
+    for key in keys {
+        assert_eq!(
+            target.call(&[b"GET", key]),
+            Reply::Bulk(Some(b"v".to_vec()))
+        );
     }
 }
