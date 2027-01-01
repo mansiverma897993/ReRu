@@ -617,10 +617,11 @@ pub fn blocking_read(
     command: &[Vec<u8>],
     store: &Store,
     probe: &crate::clients::DisconnectProbe,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, Duration)> {
+    let mut work = Duration::ZERO;
     let options = match parse_read(command) {
         Ok(options) => options,
-        Err(error) => return Ok(error),
+        Err(error) => return Ok((error, work)),
     };
     let deadline = options
         .block
@@ -630,24 +631,31 @@ pub fn blocking_read(
     let mut waiter = crate::waiters::Waiter::new(store, Some(probe));
     loop {
         if options.block.is_some() && probe.disconnected() {
-            return Ok(b"*-1\r\n".to_vec());
+            return Ok((b"*-1\r\n".to_vec(), work));
         }
-        let gate = store.command_gate.lock().unwrap();
+        let gate = crate::lock_gate(store);
+        let mut timer = crate::WorkTimer::start(Some(&mut work));
         if probe.killed() {
-            return Ok(b"*-1\r\n".to_vec());
+            drop(timer);
+            return Ok((b"*-1\r\n".to_vec(), work));
         }
         if waiter.read_only() {
-            return Ok(crate::READONLY_ERROR.to_vec());
+            drop(timer);
+            return Ok((crate::READONLY_ERROR.to_vec(), work));
         }
         if waiter.cancelled(deadline) {
-            return Ok(crate::blocking_timeout_reply(Some(probe)));
+            drop(timer);
+            return Ok((crate::blocking_timeout_reply(Some(probe)), work));
         }
         if !blocking || group_has_turn(&options, store, &waiter) {
             let response = crate::execute_checked(command, store, false);
+            timer.pause();
             crate::save_and_publish(store)?;
             if response != b"*-1\r\n" || !blocking {
-                return Ok(response);
+                drop(timer);
+                return Ok((response, work));
             }
+            timer.resume();
         }
         if !waiter.waiting() {
             let group = std::sync::Arc::from(options.group);
@@ -656,9 +664,10 @@ pub fn blocking_read(
             });
         }
         let entries = store.entries.lock().unwrap();
+        drop(timer);
         drop(gate);
         let Some(entries) = crate::wait_for_change(store, entries, deadline, Some(probe)) else {
-            return Ok(crate::blocking_timeout_reply(Some(probe)));
+            return Ok((crate::blocking_timeout_reply(Some(probe)), work));
         };
         drop(entries);
     }

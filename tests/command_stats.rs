@@ -306,16 +306,369 @@ fn blocked_time_is_not_reported_as_execution_time() {
     let server = Server::start();
     let mut client = Client::new(&server);
     assert_eq!(
-        client.call(&[b"BLPOP", b"empty", b"0.05"]),
+        client.call(&[b"BLPOP", b"empty", b"0.2"]),
         Reply::Array(None)
     );
     let report = info(&mut client, &[b"commandstats"]);
+    let blpop = rows(&report)
+        .into_iter()
+        .find(|(name, _)| name == "blpop")
+        .unwrap()
+        .1;
+    assert_eq!(blpop["calls"], "1");
+    assert_eq!(blpop["rejected_calls"], "0");
+    assert_eq!(blpop["failed_calls"], "0");
+    let single_usec: u64 = blpop["usec"].parse().unwrap();
     assert!(
-        report.contains(
-            "cmdstat_blpop:calls=1,usec=0,usec_per_call=0.00,rejected_calls=0,failed_calls=0\r\n"
-        ),
-        "{report}"
+        single_usec < 50_000,
+        "200ms BLPOP wait should not be counted as execution time: {report}"
     );
+
+    for _ in 0..100 {
+        assert_eq!(
+            client.call(&[b"BLPOP", b"empty", b"0.001"]),
+            Reply::Array(None)
+        );
+    }
+    let report = info(&mut client, &[b"commandstats"]);
+    let blpop = rows(&report)
+        .into_iter()
+        .find(|(name, _)| name == "blpop")
+        .unwrap()
+        .1;
+    let calls: u64 = blpop["calls"].parse().unwrap();
+    let total_usec: u64 = blpop["usec"].parse().unwrap();
+    assert_eq!(calls, 101);
+    assert_eq!(blpop["rejected_calls"], "0");
+    assert_eq!(blpop["failed_calls"], "0");
+    assert!(
+        total_usec > 0,
+        "repeated BLPOP calls must report non-zero execution time: {report}"
+    );
+    assert!(
+        total_usec < 100_000,
+        "repeated BLPOP waits should not be counted as execution time: {report}"
+    );
+    assert_eq!(
+        blpop["usec_per_call"],
+        format!("{:.2}", total_usec as f64 / calls as f64)
+    );
+}
+
+#[test]
+fn ready_blocking_commands_report_execution_time_and_preserve_counters() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    for index in 0..200u32 {
+        assert_eq!(
+            client.call(&[b"RPUSH", b"ready", index.to_string().as_bytes()]),
+            integer(i64::from(index + 1))
+        );
+    }
+    reset(&mut client);
+    for index in 0..200u32 {
+        let reply = client.call(&[b"BLPOP", b"ready", b"5"]);
+        assert_eq!(
+            reply,
+            Reply::Array(Some(vec![
+                Reply::Bulk(Some(b"ready".to_vec())),
+                Reply::Bulk(Some(index.to_string().into_bytes())),
+            ]))
+        );
+    }
+    assert_eq!(
+        client.call(&[b"BLPOP"]),
+        Reply::Error(b"ERR wrong number of arguments for 'blpop' command".to_vec())
+    );
+    assert_eq!(client.call(&[b"SET", b"notalist", b"v"]), ok());
+    assert_eq!(
+        client.call(&[b"BLPOP", b"notalist", b"1"]),
+        Reply::Error(b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec())
+    );
+
+    let report = info(&mut client, &[b"commandstats"]);
+    let blpop = rows(&report)
+        .into_iter()
+        .find(|(name, _)| name == "blpop")
+        .unwrap()
+        .1;
+    let calls: u64 = blpop["calls"].parse().unwrap();
+    let usec: u64 = blpop["usec"].parse().unwrap();
+    assert_eq!(calls, 201);
+    assert_eq!(blpop["rejected_calls"], "1");
+    assert_eq!(blpop["failed_calls"], "1");
+    assert!(
+        usec > 0,
+        "200 ready BLPOP calls must report execution time: {report}"
+    );
+    assert_eq!(
+        blpop["usec_per_call"],
+        format!("{:.2}", usec as f64 / calls as f64)
+    );
+}
+
+#[test]
+fn blocking_and_nonblocking_stream_reads_exclude_waits() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    assert_eq!(
+        client.call(&[b"XADD", b"s", b"1-0", b"f", b"v"]),
+        Reply::Bulk(Some(b"1-0".to_vec()))
+    );
+    assert_eq!(client.call(&[b"XGROUP", b"CREATE", b"s", b"g", b"$"]), ok());
+    reset(&mut client);
+
+    // Blocking reads that time out must exclude the 100ms wait.
+    assert_eq!(
+        client.call(&[b"XREAD", b"BLOCK", b"100", b"STREAMS", b"s", b"$"]),
+        Reply::Array(None)
+    );
+    assert_eq!(
+        client.call(&[
+            b"XREADGROUP",
+            b"GROUP",
+            b"g",
+            b"c",
+            b"BLOCK",
+            b"100",
+            b"STREAMS",
+            b"s",
+            b">"
+        ]),
+        Reply::Array(None)
+    );
+    let report = info(&mut client, &[b"commandstats"]);
+    let by_name: BTreeMap<_, _> = rows(&report).into_iter().collect();
+    assert!(
+        by_name["xread"]["usec"].parse::<u64>().unwrap() < 40_000,
+        "100ms XREAD BLOCK wait should be excluded: {report}"
+    );
+    assert!(
+        by_name["xreadgroup"]["usec"].parse::<u64>().unwrap() < 40_000,
+        "100ms XREADGROUP BLOCK wait should be excluded: {report}"
+    );
+
+    // Repeated ready reads with BLOCK must report positive work (fails on pre-#276 usec=0).
+    assert_eq!(
+        client.call(&[b"XADD", b"s", b"2-0", b"f", b"v2"]),
+        Reply::Bulk(Some(b"2-0".to_vec()))
+    );
+    let expected_first = Reply::Array(Some(vec![Reply::Array(Some(vec![
+        Reply::Bulk(Some(b"s".to_vec())),
+        Reply::Array(Some(vec![Reply::Array(Some(vec![
+            Reply::Bulk(Some(b"1-0".to_vec())),
+            Reply::Array(Some(vec![
+                Reply::Bulk(Some(b"f".to_vec())),
+                Reply::Bulk(Some(b"v".to_vec())),
+            ])),
+        ]))])),
+    ]))]));
+    let expected_second = Reply::Array(Some(vec![Reply::Array(Some(vec![
+        Reply::Bulk(Some(b"s".to_vec())),
+        Reply::Array(Some(vec![Reply::Array(Some(vec![
+            Reply::Bulk(Some(b"2-0".to_vec())),
+            Reply::Array(Some(vec![
+                Reply::Bulk(Some(b"f".to_vec())),
+                Reply::Bulk(Some(b"v2".to_vec())),
+            ])),
+        ]))])),
+    ]))]));
+    reset(&mut client);
+    assert_eq!(
+        client.call(&[
+            b"XREADGROUP",
+            b"GROUP",
+            b"g",
+            b"c",
+            b"COUNT",
+            b"1",
+            b"STREAMS",
+            b"s",
+            b">"
+        ]),
+        expected_second
+    );
+    for _ in 0..100 {
+        assert_eq!(
+            client.call(&[b"XREAD", b"COUNT", b"1", b"BLOCK", b"5000", b"STREAMS", b"s", b"0"]),
+            expected_first
+        );
+        assert_eq!(
+            client.call(&[
+                b"XREADGROUP",
+                b"GROUP",
+                b"g",
+                b"c",
+                b"COUNT",
+                b"1",
+                b"BLOCK",
+                b"5000",
+                b"STREAMS",
+                b"s",
+                b"0"
+            ]),
+            expected_second
+        );
+    }
+    let report = info(&mut client, &[b"commandstats"]);
+    let by_name: BTreeMap<_, _> = rows(&report).into_iter().collect();
+    assert_eq!(by_name["xread"]["calls"], "100");
+    assert_eq!(by_name["xread"]["rejected_calls"], "0");
+    assert_eq!(by_name["xread"]["failed_calls"], "0");
+    assert!(
+        by_name["xread"]["usec"].parse::<u64>().unwrap() > 0,
+        "ready XREAD BLOCK calls must report positive work: {report}"
+    );
+    assert_eq!(by_name["xreadgroup"]["calls"], "101");
+    assert_eq!(by_name["xreadgroup"]["rejected_calls"], "0");
+    assert_eq!(by_name["xreadgroup"]["failed_calls"], "0");
+    assert!(
+        by_name["xreadgroup"]["usec"].parse::<u64>().unwrap() > 0,
+        "ready XREADGROUP BLOCK calls must report positive work: {report}"
+    );
+
+    // Non-blocking reads with data ready report execution time and keep counters intact.
+    reset(&mut client);
+    for _ in 0..100 {
+        assert_eq!(
+            client.call(&[b"XREAD", b"COUNT", b"1", b"STREAMS", b"s", b"0"]),
+            expected_first
+        );
+        assert_eq!(
+            client.call(&[
+                b"XREADGROUP",
+                b"GROUP",
+                b"g",
+                b"c",
+                b"COUNT",
+                b"1",
+                b"STREAMS",
+                b"s",
+                b"0"
+            ]),
+            expected_second
+        );
+    }
+    let report = info(&mut client, &[b"commandstats"]);
+    let by_name: BTreeMap<_, _> = rows(&report).into_iter().collect();
+    assert_eq!(by_name["xread"]["calls"], "100");
+    assert_eq!(by_name["xread"]["rejected_calls"], "0");
+    assert_eq!(by_name["xread"]["failed_calls"], "0");
+    assert!(by_name["xread"]["usec"].parse::<u64>().unwrap() > 0);
+    assert_eq!(by_name["xreadgroup"]["calls"], "100");
+    assert_eq!(by_name["xreadgroup"]["rejected_calls"], "0");
+    assert_eq!(by_name["xreadgroup"]["failed_calls"], "0");
+    assert!(by_name["xreadgroup"]["usec"].parse::<u64>().unwrap() > 0);
+}
+
+#[test]
+fn other_blocking_commands_report_work_without_wait_time() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    for index in 0..100u32 {
+        assert_eq!(
+            client.call(&[b"RPUSH", b"src", index.to_string().as_bytes()]),
+            integer(i64::from(index + 1))
+        );
+        assert_eq!(
+            client.call(&[
+                b"ZADD",
+                b"zs",
+                index.to_string().as_bytes(),
+                format!("m{index}").as_bytes()
+            ]),
+            integer(1)
+        );
+        assert_eq!(
+            client.call(&[b"RPUSH", b"mp", index.to_string().as_bytes()]),
+            integer(i64::from(index + 1))
+        );
+    }
+    reset(&mut client);
+    for index in 0..100u32 {
+        let value = index.to_string().into_bytes();
+        let member = format!("m{index}").into_bytes();
+        assert_eq!(
+            client.call(&[b"BLMOVE", b"src", b"dst", b"LEFT", b"RIGHT", b"5"]),
+            Reply::Bulk(Some(value.clone()))
+        );
+        assert_eq!(
+            client.call(&[b"BZPOPMIN", b"zs", b"5"]),
+            Reply::Array(Some(vec![
+                Reply::Bulk(Some(b"zs".to_vec())),
+                Reply::Bulk(Some(member)),
+                Reply::Bulk(Some(value.clone())),
+            ]))
+        );
+        assert_eq!(
+            client.call(&[b"BLMPOP", b"5", b"1", b"mp", b"LEFT"]),
+            Reply::Array(Some(vec![
+                Reply::Bulk(Some(b"mp".to_vec())),
+                Reply::Array(Some(vec![Reply::Bulk(Some(value))])),
+            ]))
+        );
+    }
+    // Wait once on empty keys to ensure timeout waits are excluded.
+    assert_eq!(
+        client.call(&[b"BLMOVE", b"src", b"dst", b"LEFT", b"RIGHT", b"0.1"]),
+        Reply::Array(None)
+    );
+    assert_eq!(
+        client.call(&[b"BZPOPMIN", b"zs", b"0.1"]),
+        Reply::Array(None)
+    );
+    assert_eq!(
+        client.call(&[b"BLMPOP", b"0.1", b"1", b"mp", b"LEFT"]),
+        Reply::Array(None)
+    );
+    let report = info(&mut client, &[b"commandstats"]);
+    let by_name: BTreeMap<_, _> = rows(&report).into_iter().collect();
+    for name in ["blmove", "bzpopmin", "blmpop"] {
+        assert_eq!(by_name[name]["calls"], "101", "{name}: {report}");
+        assert_eq!(by_name[name]["rejected_calls"], "0", "{name}: {report}");
+        assert_eq!(by_name[name]["failed_calls"], "0", "{name}: {report}");
+        let usec: u64 = by_name[name]["usec"].parse().unwrap();
+        assert!(usec > 0 && usec < 40_000, "{name}: {report}");
+    }
+}
+
+#[test]
+fn pre_gate_parse_errors_report_zero_usec_and_keep_counters() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    reset(&mut client);
+    for _ in 0..50 {
+        assert_eq!(
+            client.call(&[b"BLPOP", b"k", b"notatimeout"]),
+            Reply::Error(b"ERR timeout is not a float or out of range".to_vec())
+        );
+        assert_eq!(
+            client.call(&[b"XREAD", b"BOGUS", b"s", b"0"]),
+            Reply::Error(b"ERR syntax error".to_vec())
+        );
+        assert_eq!(
+            client.call(&[b"XREADGROUP", b"GROUP", b"g", b"c", b"BOGUS", b"s", b">"]),
+            Reply::Error(b"ERR syntax error".to_vec())
+        );
+    }
+    assert_eq!(
+        client.call(&[b"BLPOP"]),
+        Reply::Error(b"ERR wrong number of arguments for 'blpop' command".to_vec())
+    );
+    let report = info(&mut client, &[b"commandstats"]);
+    let by_name: BTreeMap<_, _> = rows(&report).into_iter().collect();
+    assert_eq!(by_name["blpop"]["calls"], "50");
+    assert_eq!(by_name["blpop"]["rejected_calls"], "1");
+    assert_eq!(by_name["blpop"]["failed_calls"], "50");
+    assert_eq!(by_name["blpop"]["usec"], "0", "{report}");
+    assert_eq!(by_name["xread"]["calls"], "50");
+    assert_eq!(by_name["xread"]["rejected_calls"], "0");
+    assert_eq!(by_name["xread"]["failed_calls"], "50");
+    assert_eq!(by_name["xread"]["usec"], "0", "{report}");
+    assert_eq!(by_name["xreadgroup"]["calls"], "50");
+    assert_eq!(by_name["xreadgroup"]["rejected_calls"], "0");
+    assert_eq!(by_name["xreadgroup"]["failed_calls"], "50");
+    assert_eq!(by_name["xreadgroup"]["usec"], "0", "{report}");
 }
 
 #[test]
@@ -596,7 +949,7 @@ fn queued_commands_enter_the_histogram_when_they_execute() {
 }
 
 #[test]
-fn commands_that_can_block_have_no_histogram_outside_multi() {
+fn commands_that_can_block_record_histogram_outside_multi() {
     let server = Server::start();
     let mut client = Client::new(&server);
     client.call(&[b"BLPOP", b"empty", b"0.02"]);
@@ -606,11 +959,14 @@ fn commands_that_can_block_have_no_histogram_outside_multi() {
         counts(&mut client),
         expected(&[("blpop", (1, 0, 0)), ("xread", (2, 0, 0))])
     );
-    // Only the XREAD without BLOCK has a time.
-    assert_eq!(histogram(&mut client, &[b"blpop", b"xread"]), ["xread=1"]);
+    // Blocking commands now record execution time (excluding wait time).
+    assert_eq!(
+        histogram(&mut client, &[b"blpop", b"xread"]),
+        ["blpop=1", "xread=2"]
+    );
     assert_eq!(
         percentile_rows(&info(&mut client, &[b"latencystats"])),
-        ["info", "latency|histogram", "xread"]
+        ["blpop", "info", "latency|histogram", "xread"]
     );
 }
 

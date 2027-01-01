@@ -331,10 +331,9 @@ refused before they run, such as a wrong argument count, `NOAUTH`, `READONLY`,
 `OOM` or a Cluster redirect; `failed_calls` counts commands that ran and returned
 an error. Queued commands count when `EXEC` runs them. Unknown commands and
 subcommands have no row. Rows are sorted by name, while Redis does not define an
-order. `usec` normally excludes waiting for the command gate and persistence, but
-includes both for a non-blocking `XREAD` or `XREADGROUP`. Outside
-`MULTI`, commands that can block (`BLPOP`, `XREAD BLOCK`, and similar) add no
-`usec`, because ReRu does not separate their execution time from their wait.
+order. `usec` excludes waiting for the command gate, blocking waits, and
+persistence across commands, including blocking commands (`BLPOP`,
+`XREAD BLOCK`, and similar) and non-blocking `XREAD` or `XREADGROUP`.
 `INFO server` is the first section in the default report, `INFO all` and
 `INFO everything`. It reports `reru_version` (the same project version as
 `HELLO`), `redis_mode` (standalone or cluster), `os` (the platform name
@@ -361,13 +360,10 @@ from Redis are:
 
 - Without names, and for a container, `LATENCY HISTOGRAM` sorts by name. Redis
   uses the order of its hash table.
-- Outside `MULTI`, commands that can block are missing from both reports, for the
-  same reason that they add no `usec`.
 - A call under one microsecond keeps its nanoseconds, for example `0.401`. Redis
   counts whole microseconds and shows it as `0.001`.
 - Tracking is always on and the percentiles are fixed. `latency-tracking` and
   `latency-tracking-info-percentiles` are not `CONFIG` parameters.
-
 `INFO keyspace` reports database 0 in Redis 8.10.2's
 `db0:keys=...,expires=...,avg_ttl=...,subexpiry=...` format and omits the row
 when empty. It excludes expired keys and hashes whose fields have all expired,

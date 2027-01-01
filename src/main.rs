@@ -103,6 +103,8 @@ struct SharedStore {
     changed: Condvar,
     waiters: waiters::Queues,
     command_gate: Mutex<()>,
+    #[cfg(test)]
+    gate_waiters: std::sync::atomic::AtomicUsize,
     snapshot_path: Option<PathBuf>,
     aof_path: Option<PathBuf>,
     aof_rewrite: aof::Rewrite,
@@ -974,6 +976,7 @@ fn zpop_command(
     store: &Store,
     allow_blocking: bool,
     probe: Option<&clients::DisconnectProbe>,
+    mut work: Option<&mut Duration>,
 ) -> Vec<u8> {
     let options = match parse_zpop(command) {
         Ok(options) => options,
@@ -986,6 +989,7 @@ fn zpop_command(
             return b"*-1\r\n".to_vec();
         }
         let gate = (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
+        let timer = WorkTimer::start(work.as_deref_mut());
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
@@ -1003,6 +1007,7 @@ fn zpop_command(
             return b"*-1\r\n".to_vec();
         }
         waiter.park(options.keys, |_| Interest::SortedSet);
+        drop(timer);
         drop(gate);
         entries = match wait_for_change(store, entries, options.deadline, probe) {
             Some(entries) => entries,
@@ -1017,6 +1022,7 @@ fn blocking_move(
     store: &Store,
     allow_blocking: bool,
     probe: Option<&clients::DisconnectProbe>,
+    mut work: Option<&mut Duration>,
 ) -> Vec<u8> {
     let legacy = command[0].eq_ignore_ascii_case(b"BRPOPLPUSH");
     if command.len() != if legacy { 4 } else { 6 } {
@@ -1052,6 +1058,7 @@ fn blocking_move(
             return b"*-1\r\n".to_vec();
         }
         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+        let timer = WorkTimer::start(work.as_deref_mut());
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
@@ -1079,6 +1086,7 @@ fn blocking_move(
             } else {
                 list_ops::execute(&move_command, store).expect("valid move command")
             };
+            drop(timer);
             drop(gate);
             return response;
         }
@@ -1086,6 +1094,7 @@ fn blocking_move(
             return b"$-1\r\n".to_vec();
         }
         waiter.park(&command[1..2], |_| Interest::List);
+        drop(timer);
         drop(gate);
         entries = match wait_for_change(store, entries, deadline, probe) {
             Some(entries) => entries,
@@ -1236,11 +1245,76 @@ fn xread_ids(
         .collect()
 }
 
+/// Acquires `store.command_gate`, counting real contention in tests so
+/// gate-wait exclusion tests can prove the worker actually blocked.
+pub(crate) fn lock_gate(store: &Store) -> std::sync::MutexGuard<'_, ()> {
+    #[cfg(test)]
+    {
+        if let Ok(guard) = store.command_gate.try_lock() {
+            return guard;
+        }
+        store
+            .gate_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let guard = store.command_gate.lock().unwrap();
+        store
+            .gate_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        guard
+    }
+    #[cfg(not(test))]
+    {
+        store.command_gate.lock().unwrap()
+    }
+}
+
+/// Adds the time until drop to `total`, measuring work done under
+/// `command_gate` without counting gate waits, blocking waits, or saving.
+pub(crate) struct WorkTimer<'a> {
+    total: Option<&'a mut Duration>,
+    started: Option<Instant>,
+}
+
+impl<'a> WorkTimer<'a> {
+    pub(crate) fn start(total: Option<&'a mut Duration>) -> Self {
+        let started = total.as_ref().map(|_| Instant::now());
+        Self { total, started }
+    }
+
+    pub(crate) fn pause(&mut self) {
+        if let (Some(total), Some(started)) = (self.total.as_deref_mut(), self.started.take()) {
+            *total = total.saturating_add(started.elapsed());
+        }
+    }
+
+    pub(crate) fn resume(&mut self) {
+        if self.total.is_some() {
+            self.started = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for WorkTimer<'_> {
+    fn drop(&mut self) {
+        self.pause();
+    }
+}
+
 fn execute_command(
     command: &[Vec<u8>],
     store: &Store,
     allow_blocking: bool,
     probe: Option<&clients::DisconnectProbe>,
+) -> Vec<u8> {
+    execute_command_timed(command, store, allow_blocking, probe, None)
+}
+
+fn execute_command_timed(
+    command: &[Vec<u8>],
+    store: &Store,
+    allow_blocking: bool,
+    probe: Option<&clients::DisconnectProbe>,
+    mut work: Option<&mut Duration>,
 ) -> Vec<u8> {
     if command[0].eq_ignore_ascii_case(b"MIGRATE") {
         return store.cluster.as_ref().map_or_else(
@@ -1578,7 +1652,8 @@ fn execute_command(
                         if connection_closed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
-                        let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                        let gate = allow_blocking.then(|| lock_gate(store));
+                        let timer = WorkTimer::start(work.as_deref_mut());
                         if client_killed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
@@ -1602,6 +1677,7 @@ fn execute_command(
                             break b"*-1\r\n".to_vec();
                         }
                         waiter.park(keys, |_| Interest::List);
+                        drop(timer);
                         drop(gate);
                         entries = match wait_for_change(store, entries, deadline, probe) {
                             Some(entries) => entries,
@@ -1615,7 +1691,7 @@ fn execute_command(
     } else if command[0].eq_ignore_ascii_case(b"BLMOVE")
         || command[0].eq_ignore_ascii_case(b"BRPOPLPUSH")
     {
-        blocking_move(command, store, allow_blocking, probe)
+        blocking_move(command, store, allow_blocking, probe, work)
     } else if command[0].eq_ignore_ascii_case(b"LMPOP")
         || command[0].eq_ignore_ascii_case(b"BLMPOP")
     {
@@ -1630,6 +1706,7 @@ fn execute_command(
                     }
                     let gate =
                         (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
+                    let timer = WorkTimer::start(work.as_deref_mut());
                     if client_killed(probe) {
                         break b"*-1\r\n".to_vec();
                     }
@@ -1647,6 +1724,7 @@ fn execute_command(
                         break b"*-1\r\n".to_vec();
                     }
                     waiter.park(options.keys, |_| Interest::List);
+                    drop(timer);
                     drop(gate);
                     entries = match wait_for_change(store, entries, options.deadline, probe) {
                         Some(entries) => entries,
@@ -1661,7 +1739,7 @@ fn execute_command(
         || command[0].eq_ignore_ascii_case(b"BZPOPMIN")
         || command[0].eq_ignore_ascii_case(b"BZPOPMAX")
     {
-        zpop_command(command, store, allow_blocking, probe)
+        zpop_command(command, store, allow_blocking, probe, work)
     } else if command[0].eq_ignore_ascii_case(b"TYPE") {
         if command.len() != 2 {
             protocol::error("wrong number of arguments for 'type' command")
@@ -1834,7 +1912,8 @@ fn execute_command(
                 if blocking && connection_closed(probe) {
                     return b"*-1\r\n".to_vec();
                 }
-                let mut gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                let mut gate = allow_blocking.then(|| lock_gate(store));
+                let mut timer = WorkTimer::start(work);
                 let mut entries = store.entries.lock().unwrap();
                 match xread_ids(&mut entries, options.keys, options.ids) {
                     Err(error) => error,
@@ -1868,6 +1947,7 @@ fn execute_command(
                                 break b"*-1\r\n".to_vec();
                             }
                             waiter.park(options.keys, |index| Interest::Stream(ids[index]));
+                            timer.pause();
                             drop(gate.take());
                             entries = match wait_for_change(store, entries, deadline, probe) {
                                 Some(entries) => entries,
@@ -1878,6 +1958,7 @@ fn execute_command(
                                 break b"*-1\r\n".to_vec();
                             }
                             gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                            timer.resume();
                             entries = store.entries.lock().unwrap();
                         }
                     }
@@ -2368,7 +2449,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             }
         } else if command[0].eq_ignore_ascii_case(b"XREADGROUP") {
             let probe = client.disconnect_probe()?;
-            stream_groups::blocking_read(&command, &store, &probe)?
+            let (response, work) = stream_groups::blocking_read(&command, &store, &probe)?;
+            elapsed = Some(work);
+            response
         } else if command[0].eq_ignore_ascii_case(b"BLPOP")
             || command[0].eq_ignore_ascii_case(b"BRPOP")
             || command[0].eq_ignore_ascii_case(b"BLMOVE")
@@ -2380,8 +2463,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             || command[0].eq_ignore_ascii_case(b"XREAD")
         {
             let probe = client.disconnect_probe()?;
-            let mut response = execute_command(&command, &store, true, Some(&probe));
+            let mut work = Duration::ZERO;
+            let mut response =
+                execute_command_timed(&command, &store, true, Some(&probe), Some(&mut work));
             record_write(&store, &command, &response);
+            elapsed = Some(work);
             if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
                 let _gate = store.command_gate.lock().unwrap();
                 if let Err(error) = save_and_publish(&store) {
@@ -2430,14 +2516,8 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             client.set_queued(transaction.as_ref().map(Vec::len));
         }
         if !queues {
-            // The wait inside a blocking command is not execution time, and the
-            // two are not measured apart.
-            let elapsed = if latency::is_blocking(&command) {
-                None
-            } else {
-                Some(elapsed.unwrap_or_else(|| started.elapsed()))
-            };
-            store.command_stats.record(&command, &response, elapsed);
+            let elapsed = elapsed.unwrap_or_else(|| started.elapsed());
+            store.command_stats.record(&command, &response, Some(elapsed));
         } else if response.starts_with(b"-") {
             store.command_stats.reject(&command);
         }
@@ -2626,6 +2706,8 @@ fn main() -> io::Result<()> {
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),
         command_gate: Mutex::new(()),
+        #[cfg(test)]
+        gate_waiters: std::sync::atomic::AtomicUsize::new(0),
         snapshot_path,
         aof_path,
         rdb: rdb::Persistence::new(rdb_path),
@@ -2714,6 +2796,7 @@ fn test_store(maxmemory: usize, lazy_free: lazy_free::LazyFree) -> Store {
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),
         command_gate: Mutex::new(()),
+        gate_waiters: std::sync::atomic::AtomicUsize::new(0),
         snapshot_path: None,
         aof_path: None,
         rdb: rdb::Persistence::new(None),
@@ -2806,5 +2889,113 @@ mod role_tests {
         let mut synced = false;
         assert!(replication::apply(&store, 3, full(), &mut synced).unwrap());
         assert_eq!(value(&store), b"stale");
+    }
+}
+
+#[cfg(test)]
+mod work_timer_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn cmd(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    #[test]
+    fn command_gate_wait_is_excluded_for_stream_reads_and_blocking_pops() {
+        let store = test_store(0, lazy_free::LazyFree::start());
+        assert!(execute_command(
+            &cmd(&[b"XADD", b"s", b"1-0", b"f", b"v"]),
+            &store,
+            false,
+            None
+        )
+        .starts_with(b"$"));
+        assert_eq!(
+            execute_command(
+                &cmd(&[b"XGROUP", b"CREATE", b"s", b"g", b"0"]),
+                &store,
+                false,
+                None
+            ),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_command(&cmd(&[b"RPUSH", b"l", b"item"]), &store, false, None),
+            b":1\r\n"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = TcpStream::connect(addr).unwrap();
+        let (server_stream, peer) = listener.accept().unwrap();
+        let reg = store
+            .client_registry
+            .register(1, peer, addr, &server_stream)
+            .unwrap();
+        let probe = reg.disconnect_probe().unwrap();
+
+        let hold = Duration::from_millis(80);
+        for command in [
+            cmd(&[b"XREAD", b"COUNT", b"1", b"STREAMS", b"s", b"0"]),
+            cmd(&[
+                b"XREADGROUP",
+                b"GROUP",
+                b"g",
+                b"c",
+                b"COUNT",
+                b"1",
+                b"STREAMS",
+                b"s",
+                b">",
+            ]),
+            cmd(&[b"BLPOP", b"l", b"5"]),
+        ] {
+            let gate = store.command_gate.lock().unwrap();
+            let store_ref = Arc::clone(&store);
+            let cmd_clone = command.clone();
+            let probe_ref = &probe;
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(move || {
+                    let mut work = Duration::ZERO;
+                    let (response, measured) = if cmd_clone[0].eq_ignore_ascii_case(b"XREADGROUP") {
+                        stream_groups::blocking_read(&cmd_clone, &store_ref, probe_ref).unwrap()
+                    } else {
+                        let response = execute_command_timed(
+                            &cmd_clone,
+                            &store_ref,
+                            true,
+                            Some(probe_ref),
+                            Some(&mut work),
+                        );
+                        (response, work)
+                    };
+                    assert!(!response.starts_with(b"-"), "{response:?}");
+                    measured
+                });
+                let wait_deadline = Instant::now() + Duration::from_secs(2);
+                while store
+                    .gate_waiters
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+                {
+                    assert!(
+                        Instant::now() < wait_deadline,
+                        "{:?} never contended on command_gate",
+                        String::from_utf8_lossy(&command[0])
+                    );
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(hold);
+                drop(gate);
+                let measured = handle.join().unwrap();
+                assert!(
+                    measured < Duration::from_millis(20),
+                    "{:?} included gate wait: {measured:?}",
+                    String::from_utf8_lossy(&command[0])
+                );
+            });
+        }
+        drop(client_stream);
     }
 }
