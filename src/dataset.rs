@@ -22,6 +22,9 @@ pub(crate) struct Dataset {
 #[derive(Clone, Default)]
 struct LogicalMemory {
     bytes: u128,
+    // The last estimated size of each clean entry. Keep expired entries here
+    // until removal or editing, even after their deadline bucket is deducted.
+    charged: HashMap<Vec<u8>, usize>,
     // Multiple keys may have the same deadline. Drop each bucket once, even
     // on replicas, where logically expired entries may stay in the map.
     deadlines: BTreeMap<Instant, u128>,
@@ -30,7 +33,10 @@ struct LogicalMemory {
 
 impl LogicalMemory {
     fn add(&mut self, key: &[u8], entry: &Entry) {
-        let bytes = entry_bytes(key, entry) as u128;
+        let bytes = entry_bytes(key, entry);
+        let previous = self.charged.insert(key.to_vec(), bytes);
+        debug_assert!(previous.is_none());
+        let bytes = bytes as u128;
         if let Some(deadline) = entry.expires_at {
             if self.expired_through.is_some_and(|now| deadline.at <= now) {
                 return;
@@ -40,16 +46,16 @@ impl LogicalMemory {
         self.bytes += bytes;
     }
 
-    fn remove(&mut self, key: &[u8], entry: &Entry) {
-        let bytes = entry_bytes(key, entry) as u128;
-        if let Some(deadline) = entry.expires_at {
-            if self.expired_through.is_some_and(|now| deadline.at <= now) {
+    fn remove(&mut self, key: &[u8], expires_at: Option<Instant>) {
+        let bytes = self.charged.remove(key).expect("entry must be charged") as u128;
+        if let Some(deadline) = expires_at {
+            if self.expired_through.is_some_and(|now| deadline <= now) {
                 return;
             }
-            let bucket = self.deadlines.get_mut(&deadline.at).unwrap();
+            let bucket = self.deadlines.get_mut(&deadline).unwrap();
             *bucket -= bytes;
             if *bucket == 0 {
-                self.deadlines.remove(&deadline.at);
+                self.deadlines.remove(&deadline);
             }
         }
         self.bytes -= bytes;
@@ -134,15 +140,19 @@ impl Dataset {
     }
 
     pub fn insert(&mut self, key: Vec<u8>, value: Entry) -> Option<Entry> {
-        self.memory.add(&key, &value);
         match self.entries.entry(key) {
             MapEntry::Occupied(mut entry) => {
                 if !self.edited.remove(entry.key()) {
-                    self.memory.remove(entry.key(), entry.get());
+                    self.memory.remove(
+                        entry.key(),
+                        entry.get().expires_at.map(|deadline| deadline.at),
+                    );
                 }
+                self.memory.add(entry.key(), &value);
                 Some(entry.insert(value))
             }
             MapEntry::Vacant(entry) => {
+                self.memory.add(entry.key(), &value);
                 Arc::make_mut(&mut self.scan).insert(entry.key());
                 entry.insert(value);
                 None
@@ -162,7 +172,10 @@ impl Dataset {
         match self.entries.entry(key) {
             MapEntry::Occupied(entry) => {
                 if was_clean {
-                    self.memory.remove(entry.key(), entry.get());
+                    self.memory.remove(
+                        entry.key(),
+                        entry.get().expires_at.map(|deadline| deadline.at),
+                    );
                 }
                 entry.into_mut()
             }
@@ -177,7 +190,8 @@ impl Dataset {
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let entry = self.entries.get_mut(key)?;
         if !self.edited.contains(key) {
-            self.memory.remove(key, entry);
+            self.memory
+                .remove(key, entry.expires_at.map(|deadline| deadline.at));
             self.edited.insert(key.to_vec());
         }
         Some(entry)
@@ -186,7 +200,8 @@ impl Dataset {
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
         if !self.edited.remove(key) {
-            self.memory.remove(key, &entry);
+            self.memory
+                .remove(key, entry.expires_at.map(|deadline| deadline.at));
         }
         Arc::make_mut(&mut self.scan).remove(key);
         Some(entry)
@@ -277,7 +292,8 @@ impl Dataset {
         for (key, old) in previous {
             if let Some(old) = old {
                 if !self.edited.remove(key) {
-                    self.memory.remove(key, &old);
+                    self.memory
+                        .remove(key, old.expires_at.map(|deadline| deadline.at));
                 }
             }
             let new = self.entries.get(key);
@@ -344,6 +360,42 @@ mod tests {
         check(&mut dataset, late);
         dataset.clear();
         check(&mut dataset, late);
+    }
+
+    #[test]
+    fn charged_sizes_survive_expiry_edits_and_replacement() {
+        let mut dataset = Dataset::default();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        dataset.insert(b"a".to_vec(), string(b"one", Some(deadline)));
+        dataset.insert(b"b".to_vec(), string(b"larger", Some(deadline)));
+        dataset.insert(b"keep".to_vec(), string(b"value", None));
+        check(&mut dataset, now);
+
+        // Removing one of two entries in the same deadline bucket must leave
+        // the other's contribution intact until the deadline passes.
+        dataset.remove(b"a");
+        check(&mut dataset, now);
+        dataset.insert(b"a".to_vec(), string(b"replaced", Some(deadline)));
+        check(&mut dataset, deadline);
+        dataset.remove(b"a");
+        check(&mut dataset, deadline);
+
+        // An already expired clean entry can be replaced with another expired
+        // entry, then made live and removed while still dirty.
+        dataset.insert(b"b".to_vec(), string(b"expired", Some(deadline)));
+        check(&mut dataset, deadline);
+        dataset.get_mut(b"b").unwrap().expires_at = None;
+        check(&mut dataset, deadline);
+        dataset.get_mut(b"b").unwrap().value = Value::String(b"edited".to_vec());
+        dataset.remove(b"b");
+        check(&mut dataset, deadline);
+
+        dataset.get_mut(b"keep").unwrap().value = Value::String(b"dirty".to_vec());
+        dataset.insert(b"keep".to_vec(), string(b"new", None));
+        check(&mut dataset, deadline);
+        dataset.remove(b"keep");
+        check(&mut dataset, deadline);
     }
 
     #[test]

@@ -71,6 +71,36 @@ fn logical_memory_matches_key_sizes_after_transaction_rollback_and_eviction() {
 }
 
 #[test]
+fn unlink_large_set_after_info_preserves_remaining_logical_memory() {
+    let server = Server::start();
+    let mut client = Client::with_read_timeout(&server, std::time::Duration::from_secs(15));
+    assert_eq!(client.call(&[b"SET", b"keep", b"value"]), ok());
+    for start in (0..250_000u32).step_by(10_000) {
+        let mut args = vec![b"SADD".to_vec(), b"large".to_vec()];
+        args.extend((start..start + 10_000).map(|number| number.to_be_bytes().to_vec()));
+        assert_eq!(client.call_many(&args), Reply::Integer(10_000));
+    }
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"large"]),
+        Reply::Integer(5_000_069)
+    );
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"keep"]),
+        Reply::Integer(73)
+    );
+    // INFO charges the final size before UNLINK removes the set.
+    check_logical_memory(&mut client, &[b"large", b"keep"]);
+    assert_eq!(client.call(&[b"UNLINK", b"large"]), Reply::Integer(1));
+    assert_eq!(client.call(&[b"EXISTS", b"large"]), Reply::Integer(0));
+    assert_eq!(client.call(&[b"GET", b"keep"]), bulk(b"value"));
+    assert_eq!(
+        client.call(&[b"MEMORY", b"USAGE", b"keep"]),
+        Reply::Integer(73)
+    );
+    check_logical_memory(&mut client, &[b"large", b"keep"]);
+}
+
+#[test]
 fn noeviction_rejects_growth_without_changing_data_or_watches() {
     let server = Server::start_with(&["--maxmemory", "220", "--maxmemory-policy", "noeviction"]);
     let mut client = Client::new(&server);

@@ -769,7 +769,19 @@ impl Eviction {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENTRY_ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn entry_estimates() -> usize {
+    ENTRY_ESTIMATES.with(std::cell::Cell::get)
+}
+
 pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
+    #[cfg(test)]
+    ENTRY_ESTIMATES.with(|count| count.set(count.get() + 1));
     let content = match &entry.value {
         Value::String(bytes) => bytes.len(),
         Value::List(items) => items.estimated_bytes(),
