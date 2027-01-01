@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use crate::{persistence, Entry};
+use crate::{persistence, protocol, Entry, Store};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"RERUREP2";
 pub const MAX_FRAME: usize = 512 * 1024 * 1024;
@@ -15,6 +18,307 @@ pub enum Update<'a> {
         changed_keys: HashSet<Vec<u8>>,
         entries: HashMap<Vec<u8>, Entry>,
     },
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often a quiet replica link checks that its role is still current.
+const LINK_POLL: Duration = Duration::from_millis(100);
+const RETRY_DELAY: Duration = Duration::from_millis(200);
+
+#[derive(Clone)]
+pub struct Upstream {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Default)]
+struct State {
+    upstream: Option<Upstream>,
+    generation: u64,
+    demotions: u64,
+}
+
+/// Whether this server is a primary or follows one.
+///
+/// The role only changes while `command_gate` is held, so a caller that holds
+/// the gate sees a stable answer. `state` is a leaf lock: nothing else is
+/// acquired while it is held. Every change bumps `generation`, and a follower
+/// compares its own generation under the gate before it applies anything.
+/// Addresses alone would not do: after A -> B -> A the address matches again,
+/// but a frame read from the first link to A is still stale.
+pub struct Role {
+    state: Mutex<State>,
+    password: Option<Vec<u8>>,
+}
+
+impl Role {
+    pub fn new(password: Option<Vec<u8>>) -> Self {
+        Self {
+            state: Mutex::default(),
+            password,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub fn is_replica(&self) -> bool {
+        self.state().upstream.is_some()
+    }
+
+    /// Counts changes to a new primary, so a blocked writer notices a demotion
+    /// even if the server was promoted again before it woke.
+    pub fn demotions(&self) -> u64 {
+        self.state().demotions
+    }
+
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.state().generation == generation
+    }
+}
+
+/// Makes the server follow `upstream`, or a primary again for `None`, and
+/// retires the previous follower without waiting for it. The caller holds
+/// `command_gate`, except at startup before the listener accepts clients.
+pub fn set_upstream(store: &Store, upstream: Option<Upstream>) -> io::Result<()> {
+    let was_replica = store.role.is_replica();
+    // Writes made earlier in the same EXEC belong to the primary role: persist
+    // and publish them before the downstream links are dropped.
+    if !was_replica {
+        if let Err(error) = crate::save_and_publish(store) {
+            eprintln!("persistence before role change failed: {error}");
+        }
+    }
+    {
+        // The new follower blocks on this lock until the role is in place, and
+        // a failed spawn leaves the role untouched.
+        let mut state = store.role.state();
+        let generation = state.generation.wrapping_add(1);
+        if let Some(upstream) = upstream.clone() {
+            let store = Store::clone(store);
+            std::thread::Builder::new()
+                .name("replica".into())
+                .spawn(move || follow(&upstream, generation, &store))?;
+        }
+        state.generation = generation;
+        if upstream.is_some() {
+            state.demotions = state.demotions.wrapping_add(1);
+        }
+        state.upstream = upstream;
+    }
+    let is_replica = store.role.is_replica();
+    if !was_replica && is_replica {
+        // ReRu has no chained replication.
+        store.replicas.lock().unwrap().clear();
+        store.client_registry.kill_replicas();
+        store.expiry.clear();
+    } else if was_replica && !is_replica {
+        store.expiry.rebuild(&store.entries.lock().unwrap());
+    }
+    // Taking the dataset lock first means a blocked client is either waiting on
+    // the condition variable or has not checked the role yet.
+    let _entries = store.entries.lock().unwrap();
+    store.changed.notify_all();
+    Ok(())
+}
+
+/// `REPLICAOF NO ONE` and `REPLICAOF host port`. The caller holds
+/// `command_gate`.
+pub fn replicaof(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    if command.len() != 3 {
+        return protocol::error("wrong number of arguments for 'replicaof' command");
+    }
+    if store.cluster.is_some() {
+        return protocol::error("REPLICAOF not allowed in cluster mode.");
+    }
+    let upstream =
+        if command[1].eq_ignore_ascii_case(b"NO") && command[2].eq_ignore_ascii_case(b"ONE") {
+            if !store.role.is_replica() {
+                return b"+OK\r\n".to_vec();
+            }
+            None
+        } else {
+            let Some(port) =
+                protocol::parse_int(&command[2]).and_then(|port| u16::try_from(port).ok())
+            else {
+                return protocol::error("Invalid master port");
+            };
+            let Ok(host) = std::str::from_utf8(&command[1]) else {
+                return protocol::error("Invalid master host");
+            };
+            if store.aof_path.is_some() {
+                return protocol::error("REPLICAOF is not supported with --appendonly");
+            }
+            if store.role.state().upstream.as_ref().is_some_and(|current| {
+                current.port == port && current.host.eq_ignore_ascii_case(host)
+            }) {
+                return b"+OK Already connected to specified master\r\n".to_vec();
+            }
+            Some(Upstream {
+                host: host.to_owned(),
+                port,
+            })
+        };
+    match set_upstream(store, upstream) {
+        Ok(()) => b"+OK\r\n".to_vec(),
+        Err(error) => protocol::error(&format!("cannot start replication: {error}")),
+    }
+}
+
+/// The follower's side of the link. Reads wake up regularly so that a retired
+/// follower stops even when its primary sends nothing.
+struct Link<'a> {
+    stream: TcpStream,
+    role: &'a Role,
+    generation: u64,
+    deadline: Option<Instant>,
+}
+
+impl Read for Link<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if !self.role.is_current(self.generation) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match self.stream.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+fn connect(upstream: &Upstream) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "primary address did not resolve");
+    for address in format!("{}:{}", upstream.host, upstream.port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// One connection to the primary: handshake, full sync, then updates.
+fn sync(upstream: &Upstream, generation: u64, store: &Store) -> io::Result<()> {
+    let stream = connect(upstream)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(LINK_POLL))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let mut link = Link {
+        stream,
+        role: &store.role,
+        generation,
+        deadline: None,
+    };
+    if let Some(password) = &store.role.password {
+        link.stream
+            .write_all(&protocol::array(&[b"AUTH".to_vec(), password.clone()]))?;
+        link.deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+        let mut reply = [0; 5];
+        link.read_exact(&mut reply)?;
+        if &reply != b"+OK\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "primary authentication failed",
+            ));
+        }
+        link.deadline = None;
+    }
+    // Do not ask a retired primary to encode a snapshot nobody will apply.
+    if !store.role.is_current(generation) {
+        return Ok(());
+    }
+    link.stream.write_all(b"*1\r\n$8\r\nREPLSYNC\r\n")?;
+    let mut synced = false;
+    loop {
+        let mut length = [0; 8];
+        link.read_exact(&mut length)?;
+        let size = u64::from_be_bytes(length);
+        if size > MAX_FRAME as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replica snapshot too large",
+            ));
+        }
+        let mut bytes = vec![0; size as usize];
+        link.read_exact(&mut bytes)?;
+        // Decode outside the gate; only installing the result holds it.
+        if !apply(store, generation, decode(&bytes)?, &mut synced)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Installs one decoded frame. Returns false, without touching anything, if the
+/// role changed since this follower started.
+pub(crate) fn apply(
+    store: &Store,
+    generation: u64,
+    update: Update,
+    synced: &mut bool,
+) -> io::Result<bool> {
+    let _gate = store.command_gate.lock().unwrap();
+    if !store.role.is_current(generation) {
+        return Ok(false);
+    }
+    match update {
+        Update::Full { entries, snapshot } if !*synced => {
+            if let Some(path) = &store.snapshot_path {
+                persistence::save(path, snapshot)?;
+            }
+            store.entries.lock().unwrap().replace(entries);
+            for item in store.watched_keys.lock().unwrap().values_mut() {
+                item.revision = item.revision.wrapping_add(1);
+            }
+            *synced = true;
+        }
+        Update::Delta {
+            changed_keys,
+            entries,
+        } if *synced => {
+            store.entries.lock().unwrap().apply_delta(
+                &changed_keys,
+                entries,
+                store.snapshot_path.as_deref(),
+            )?;
+            for key in &changed_keys {
+                crate::invalidate_watch(store, key);
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected ReRu replication frame",
+            ));
+        }
+    }
+    store.changed.notify_all();
+    Ok(true)
+}
+
+/// Keeps the link to one primary up until the role moves on.
+fn follow(upstream: &Upstream, generation: u64, store: &Store) {
+    while store.role.is_current(generation) {
+        if let Err(error) = sync(upstream, generation, store) {
+            if store.role.is_current(generation) {
+                eprintln!(
+                    "replica link {}:{}: {error}",
+                    upstream.host.escape_debug(),
+                    upstream.port
+                );
+            }
+        }
+        std::thread::sleep(RETRY_DELAY);
+    }
 }
 
 fn invalid() -> io::Error {

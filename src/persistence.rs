@@ -168,7 +168,8 @@ fn encode_entries<'a>(
                 }
             }
             Value::VectorSet(set) => {
-                output.push(10);
+                let with_attributes = set.has_attributes();
+                output.push(if with_attributes { 12 } else { 10 });
                 put_u64(&mut output, set.dimensions as u64);
                 output.push(u8::from(
                     set.quantization == crate::vector_sets::Quantization::F32,
@@ -184,6 +185,9 @@ fn encode_entries<'a>(
                         .flat_map(|v| v.to_le_bytes())
                         .collect::<Vec<_>>();
                     put_bytes(&mut output, &bytes)?;
+                    if with_attributes {
+                        put_bytes(&mut output, &vector.attribute)?;
+                    }
                 }
             }
         }
@@ -355,7 +359,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<HashMap<Vec<u8>, Entry>> {
                 }
                 Value::Array(array)
             }
-            10 => {
+            10 | 12 => {
                 let dimensions = usize::try_from(read_u64(&mut cursor)?).map_err(|_| invalid())?;
                 if !(1..=crate::vector_sets::MAX_DIMENSIONS).contains(&dimensions) {
                     return Err(invalid());
@@ -389,7 +393,11 @@ pub fn decode(bytes: &[u8]) -> io::Result<HashMap<Vec<u8>, Entry>> {
                     if values.iter().any(|v| !v.is_finite()) {
                         return Err(invalid());
                     }
-                    set.insert(member, values);
+                    let mut vector = crate::vector_sets::Vector::new(values, quantization);
+                    if kind[0] == 12 {
+                        vector.attribute = read_bytes(&mut cursor)?;
+                    }
+                    set.members.insert(member, vector);
                 }
                 Value::VectorSet(set)
             }
@@ -626,6 +634,62 @@ mod tests {
             bad_mode,
             nan,
             duplicate,
+            valid[..valid.len() - 1].to_vec(),
+        ] {
+            assert!(decode(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn vector_attribute_snapshot_round_trips_and_rejects_damaged_input() {
+        let mut valid = MAGIC.to_vec();
+        put_u64(&mut valid, 1);
+        put_bytes(&mut valid, b"key").unwrap();
+        put_u64(&mut valid, u64::MAX);
+        let kind_offset = valid.len();
+        valid.push(12);
+        let dimension_offset = valid.len();
+        put_u64(&mut valid, 2);
+        let mode_offset = valid.len();
+        valid.push(0);
+        let count_offset = valid.len();
+        put_u64(&mut valid, 2);
+        let values = [1f32.to_le_bytes(), 0f32.to_le_bytes()].concat();
+        put_bytes(&mut valid, b"a").unwrap();
+        put_bytes(&mut valid, &values).unwrap();
+        let value_offset = valid.len() - 8;
+        put_bytes(&mut valid, b"text\0").unwrap();
+        put_bytes(&mut valid, b"b").unwrap();
+        let second_member = valid.len() - 1;
+        put_bytes(&mut valid, &values).unwrap();
+        let last_attribute = valid.len();
+        put_bytes(&mut valid, b"").unwrap();
+
+        let decoded = decode(&valid).unwrap();
+        let Value::VectorSet(set) = &decoded[b"key".as_slice()].value else {
+            panic!("expected vector set")
+        };
+        assert_eq!(set.members[b"a".as_slice()].attribute, b"text\0");
+        assert!(set.members[b"b".as_slice()].attribute.is_empty());
+        assert_eq!(encode(&decoded).unwrap(), valid);
+
+        let damage = |offset: usize, bytes: &[u8]| {
+            let mut damaged = valid.clone();
+            damaged[offset..offset + bytes.len()].copy_from_slice(bytes);
+            damaged
+        };
+        for invalid in [
+            damage(kind_offset, &[10]),
+            damage(dimension_offset, &0u64.to_be_bytes()),
+            damage(mode_offset, &[2]),
+            damage(count_offset, &0u64.to_be_bytes()),
+            damage(count_offset, &3u64.to_be_bytes()),
+            damage(count_offset, &u64::MAX.to_be_bytes()),
+            damage(value_offset, &f32::NAN.to_le_bytes()),
+            damage(second_member, b"a"),
+            damage(last_attribute, &1u64.to_be_bytes()),
+            damage(last_attribute, &u64::MAX.to_be_bytes()),
+            valid[..last_attribute].to_vec(),
             valid[..valid.len() - 1].to_vec(),
         ] {
             assert!(decode(&invalid).is_err());

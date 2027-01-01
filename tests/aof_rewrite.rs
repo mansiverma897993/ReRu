@@ -48,6 +48,33 @@ fn wait(c: &mut Client, completed: u64) {
 }
 
 #[test]
+#[ignore = "uses two 256 MiB hash values and a 512 MiB AOF"]
+fn rewrite_replays_large_hash_after_copy_and_rename() {
+    let path = path();
+    let filename = path.to_str().unwrap();
+    // HSET + k + f leaves exactly this much room in a client command.
+    let len = reru::protocol::MAX_BULK - 6;
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut c = Client::with_read_timeout(&server, Duration::from_secs(60));
+        assert_eq!(c.call(&[b"HSET", b"k", b"f", &vec![b'x'; len]]), integer(1));
+        assert_eq!(c.call(&[b"COPY", b"k", b"copy"]), integer(1));
+        assert_eq!(c.call(&[b"RENAME", b"k", b"kk"]), ok());
+        start(&mut c);
+        wait(&mut c, 1);
+    }
+    {
+        let server = Server::start_with(&["--appendonly", filename]);
+        let mut c = Client::new(&server);
+        assert_eq!(c.call(&[b"EXISTS", b"k"]), integer(0));
+        for key in [b"copy".as_slice(), b"kk"] {
+            assert_eq!(c.call(&[b"HSTRLEN", key, b"f"]), integer(len as i64));
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rewrite_compacts_history_and_restores_all_types_expiry_and_stream_last_id() {
     let path = path();
     let filename = path.to_str().unwrap();

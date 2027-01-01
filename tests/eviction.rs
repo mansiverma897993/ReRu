@@ -460,3 +460,19 @@ fn deleted_key_does_not_keep_its_old_lfu_history() {
     assert_eq!(client.call(&[b"GET", b"hot"]), Reply::Bulk(None));
     assert_eq!(client.call(&[b"GET", b"new"]), bulk(&value));
 }
+
+#[test]
+fn pubsub_help_does_not_refresh_a_key_named_help() {
+    let server = Server::start_with(&["--maxmemory", "345", "--maxmemory-policy", "allkeys-lru"]);
+    let mut client = Client::new(&server);
+    let value = vec![b'v'; 100];
+    assert_eq!(client.call(&[b"SET", b"HELP", &value]), ok());
+    assert_eq!(client.call(&[b"SET", b"hot", &value]), ok());
+    assert!(matches!(
+        client.call(&[b"PUBSUB", b"HELP"]),
+        Reply::Array(Some(_))
+    ));
+    assert_eq!(client.call(&[b"SET", b"new", &value]), ok());
+    assert_eq!(client.call(&[b"GET", b"HELP"]), Reply::Bulk(None));
+    assert_eq!(client.call(&[b"GET", b"hot"]), bulk(&value));
+}

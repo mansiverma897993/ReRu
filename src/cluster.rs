@@ -212,6 +212,12 @@ impl Cluster {
             }
             return self.slots();
         }
+        if subcommand.eq_ignore_ascii_case(b"COUNTKEYSINSLOT") {
+            return count_keys_in_slot(command, store);
+        }
+        if subcommand.eq_ignore_ascii_case(b"GETKEYSINSLOT") {
+            return get_keys_in_slot(command, store);
+        }
         if subcommand.eq_ignore_ascii_case(b"SETSLOT") {
             return self.setslot(command, store);
         }
@@ -517,9 +523,62 @@ pub(crate) fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         {
             command.len() == 2
         }
+        Some(subcommand) if subcommand.eq_ignore_ascii_case(b"COUNTKEYSINSLOT") => {
+            command.len() == 3
+        }
+        Some(subcommand) if subcommand.eq_ignore_ascii_case(b"GETKEYSINSLOT") => command.len() == 4,
         Some(subcommand) if subcommand.eq_ignore_ascii_case(b"SETSLOT") => command.len() >= 4,
         _ => command.len() >= 2,
     })
+}
+
+/// Keys this node stores for `slot` that have not expired. A node that is
+/// importing the slot includes keys written to it with `ASKING`.
+fn live_keys_in_slot(entries: &HashMap<Vec<u8>, Entry>, slot: u16) -> impl Iterator<Item = &[u8]> {
+    let now = std::time::Instant::now();
+    entries
+        .iter()
+        .filter(move |(key, entry)| key_slot(key) == slot && entry.is_live_at(now))
+        .map(|(key, _)| key.as_slice())
+}
+
+fn slot_number(value: i64) -> Option<u16> {
+    u16::try_from(value).ok().filter(|slot| *slot < SLOT_COUNT)
+}
+
+fn count_keys_in_slot(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    if command.len() != 3 {
+        return protocol::error("wrong number of arguments for 'cluster|countkeysinslot' command");
+    }
+    let Some(slot) = protocol::parse_int(&command[2]) else {
+        return protocol::error("value is not an integer or out of range");
+    };
+    let Some(slot) = slot_number(slot) else {
+        return protocol::error("Invalid slot");
+    };
+    let entries = store.entries.lock().unwrap();
+    format!(":{}\r\n", live_keys_in_slot(&entries, slot).count()).into_bytes()
+}
+
+fn get_keys_in_slot(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    if command.len() != 4 {
+        return protocol::error("wrong number of arguments for 'cluster|getkeysinslot' command");
+    }
+    let (Some(slot), Some(count)) = (
+        protocol::parse_int(&command[2]),
+        protocol::parse_int(&command[3]),
+    ) else {
+        return protocol::error("value is not an integer or out of range");
+    };
+    let (Some(slot), Ok(count)) = (slot_number(slot), usize::try_from(count)) else {
+        return protocol::error("Invalid slot or number of keys");
+    };
+    let entries = store.entries.lock().unwrap();
+    let keys: Vec<Vec<u8>> = live_keys_in_slot(&entries, slot)
+        .take(count)
+        .map(<[u8]>::to_vec)
+        .collect();
+    protocol::array(&keys)
 }
 
 fn ranges(owner: &[u8]) -> Vec<(u16, u16, usize)> {
@@ -576,18 +635,16 @@ fn parse_node(spec: &str) -> io::Result<Node> {
     })
 }
 
+/// What stands in the first braces of a key. If it is not empty, it alone
+/// decides the slot.
+pub(crate) fn hash_tag(key: &[u8]) -> Option<&[u8]> {
+    let start = key.iter().position(|&byte| byte == b'{')? + 1;
+    let end = key[start..].iter().position(|&byte| byte == b'}')?;
+    (end > 0).then(|| &key[start..start + end])
+}
+
 pub(crate) fn key_slot(key: &[u8]) -> u16 {
-    let hash_input = key
-        .iter()
-        .position(|&byte| byte == b'{')
-        .and_then(|start| {
-            key[start + 1..]
-                .iter()
-                .position(|&byte| byte == b'}')
-                .filter(|&end| end > 0)
-                .map(|end| &key[start + 1..start + 1 + end])
-        })
-        .unwrap_or(key);
+    let hash_input = hash_tag(key).unwrap_or(key);
     let mut crc = 0u16;
     for &byte in hash_input {
         crc ^= u16::from(byte) << 8;

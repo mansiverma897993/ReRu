@@ -84,14 +84,16 @@ authentication settings, and the pub/sub hub.
 | `lib.rs` | Library root; exports `protocol` for out-of-tree tooling such as `fuzz/` |
 | `protocol.rs` | RESP2 reader and reply writers; size and argument limits |
 | `connection.rs` | `HELLO`, `SELECT`, `CLIENT`, `RESET`, per-socket metadata |
-| `command_stats.rs` | Lock-free per-command counters for `INFO commandstats` |
+| `command_stats.rs` | Lock-free per-command counters and latency histograms for `INFO commandstats`, `INFO latencystats`, and `LATENCY HISTOGRAM` |
+| `lazy_free.rs` | Background thread and bounded queue that free values removed by `UNLINK` and `ASYNC` flushes |
 | `latency.rs` | Command latency threshold, per-second spike samples, and `LATENCY` inspection/reset commands |
 | `cache.rs` | String and cache commands, conditional writes, expiry on access |
 | `list_ops.rs` | List commands and blocking pops/moves |
 | `collections.rs` | Hash and set commands |
 | `sorted_sets.rs` | Sorted sets, ranges, and blocking pops |
 | `sorted_sets/algebra.rs` | `ZUNION`, `ZINTER`, `ZDIFF` and store variants |
-| `vector_sets.rs` | Q8/FP32 vector storage and exact `VSIM ... TRUTH` search |
+| `sort.rs` | `SORT` and `SORT_RO`, which sort a copy without the command gate |
+| `vector_sets.rs` | Q8/FP32 vector storage, member attributes and exact `VSIM ... TRUTH` search |
 | `arrays.rs` | Sparse indexed byte strings, cursor/ring insertion, ranges, predicates and aggregates |
 | `bitmaps.rs` | Bit operations and `BITFIELD` |
 | `streams.rs` | Stream storage, IDs, ranges, trimming, entry replies |
@@ -108,7 +110,7 @@ authentication settings, and the pub/sub hub.
 | `persistence.rs` | ReRu snapshot format (save, load, frames) |
 | `aof.rs` | Append-only file: replay, append, background rewrite |
 | `rdb.rs` | Redis RDB subset: load, `SAVE`, `BGSAVE`, `DUMP`, `RESTORE` |
-| `replication.rs` | Replica frame encoding and replica connection bookkeeping |
+| `replication.rs` | Replica frame encoding, the runtime role, `REPLICAOF` and the follower |
 | `auth.rs` | Default-user password settings and password-file parsing |
 
 Each module owns its command handlers as `pub fn` functions that take the
@@ -124,10 +126,18 @@ parsed command and the store, and return raw RESP bytes.
 4. Blocking commands (`BLPOP`, `XREAD`, `BZPOPMIN`, …) take a separate path that
    waits on the condition variable with a deadline.
 5. Everything else goes through `execute_command`, a dispatch over the command
-   name that delegates to the owning module.
+   name that delegates to the owning module. `SORT` and `SORT_RO` outside a
+   transaction sort a copy of the elements first, in `sort::prepare`, before
+   they take the command gate to finish. They hold it from the start for a
+   `STORE` with patterns that read other keys, and for a `GET` that has to wait
+   for the sort because of `LIMIT`.
 6. After a mutating command, `record_write` updates watch registrations,
    `is_mutating` decides whether persistence runs, and `save_and_publish`
    writes the snapshot/AOF and forwards the change to replicas.
+7. Values removed by `UNLINK` or an `ASYNC` flush are parked in `lazy_free.rs`
+   while the locks are held. The guard that holds the command gate collects them,
+   releases the gate, then hands them to the `lazy-free` thread. The client
+   thread frees them if the queue is full or the thread is gone.
 
 Cluster mode stores per-slot ownership and local migration state in a separate
 atomic `--cluster-state` file. A client connection carries one-command `ASKING`
@@ -204,10 +214,19 @@ Run `cargo bench --bench core -- bounded_set_growth` to compare the same growing
 ## Concurrency rules
 
 - Take `command_gate` before mutating shared state.
+- Work done on a copy without the gate must check, once it has the gate, that
+  its source is unchanged before it writes. `SORT ... STORE` does this with
+  `ClientWatches`.
 - Do not hold a lock while blocking on `changed`; wait on the condition
   variable and re-check.
 - Notify `changed` after any write that could unblock a waiter.
 - Blocking paths must return immediately inside `MULTI`/`EXEC`.
+- The primary/replica role changes only under `command_gate`. Its own lock is a
+  leaf: take nothing while holding it. A check of the role is authoritative only
+  under the gate, so write paths check again at the point of execution.
+- A follower applies a frame only if, under the gate, its generation is still
+  the current one. Role changes never join the old follower; it exits on its
+  next read, connect or retry.
 
 ## Testing structure
 

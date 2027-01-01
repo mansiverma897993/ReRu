@@ -31,6 +31,7 @@ pub struct Waiter<'a> {
 struct Registration<'a> {
     ticket: u64,
     keys: &'a [Vec<u8>],
+    demotions: u64,
     _blocked: Option<Blocking<'a>>,
 }
 
@@ -45,6 +46,16 @@ impl<'a> Waiter<'a> {
 
     pub fn waiting(&self) -> bool {
         self.registration.is_some()
+    }
+
+    /// Whether a write must be refused: the server is a replica, or became one
+    /// while this client waited. Check under the command gate.
+    pub fn read_only(&self) -> bool {
+        self.store.read_only()
+            || self
+                .registration
+                .as_ref()
+                .is_some_and(|registration| registration.demotions != self.store.role.demotions())
     }
 
     // Check again under the gate, in case cancellation won the race to it.
@@ -92,6 +103,7 @@ impl<'a> Waiter<'a> {
         self.registration = Some(Registration {
             ticket,
             keys,
+            demotions: self.store.role.demotions(),
             _blocked: self.probe.map(DisconnectProbe::begin_block),
         });
     }

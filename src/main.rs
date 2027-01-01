@@ -19,6 +19,7 @@ mod geo;
 mod hyperloglog;
 mod keyspace;
 mod latency;
+mod lazy_free;
 mod list_ops;
 mod persistence;
 mod protocol;
@@ -26,6 +27,7 @@ mod pubsub;
 mod rdb;
 mod replication;
 mod slowlog;
+mod sort;
 mod sorted_sets;
 mod stream_groups;
 mod streams;
@@ -34,7 +36,7 @@ mod waiters;
 
 use dataset::Dataset;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
@@ -96,6 +98,7 @@ impl Entry {
 }
 
 struct SharedStore {
+    started_at: Instant,
     entries: Mutex<Dataset>,
     changed: Condvar,
     waiters: waiters::Queues,
@@ -106,13 +109,14 @@ struct SharedStore {
     auth: auth::Settings,
     rdb: rdb::Persistence,
     replicas: Mutex<Vec<SyncSender<Arc<[u8]>>>>,
-    read_only: bool,
+    role: replication::Role,
     watched_keys: Mutex<HashMap<Vec<u8>, WatchRegistration>>,
     pending_keys: Mutex<HashSet<Vec<u8>>>,
     staged_keys: Mutex<Option<HashSet<Vec<u8>>>>,
     eviction: eviction::Eviction,
     expiry: expiry::Expiry,
     latency: latency::Monitor,
+    lazy_free: lazy_free::LazyFree,
     slowlog: slowlog::SlowLog,
     command_stats: command_stats::CommandStats,
     clients: Arc<clients::Limits>,
@@ -225,6 +229,26 @@ fn invalidate_watch(store: &Store, key: &[u8]) {
 
 type Store = Arc<SharedStore>;
 
+impl SharedStore {
+    fn read_only(&self) -> bool {
+        self.role.is_replica()
+    }
+}
+
+const READONLY_ERROR: &[u8] = b"-READONLY You can't write against a read only replica.\r\n";
+
+/// Whether the current role refuses this client command. CONFIG SET changes
+/// this server's settings, not the dataset. The answer is only stable while the
+/// caller holds command_gate.
+fn write_denied(command: &[Vec<u8>], store: &Store) -> bool {
+    store.read_only()
+        && is_mutating(command)
+        && !(command[0].eq_ignore_ascii_case(b"CONFIG")
+            && command
+                .get(1)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"SET")))
+}
+
 fn connection_closed(probe: Option<&clients::DisconnectProbe>) -> bool {
     probe.is_some_and(clients::DisconnectProbe::disconnected)
 }
@@ -291,6 +315,7 @@ fn is_mutating(command: &[Vec<u8>]) -> bool {
         || list_ops::is_mutating(command)
         || hyperloglog::is_mutating(command)
         || bitmaps::is_mutating(command)
+        || sort::is_mutating(command)
         || sorted_sets::is_mutating(command)
         || vector_sets::is_mutating(command)
         || collections::is_mutating(command)
@@ -344,6 +369,7 @@ fn record_write(store: &Store, command: &[Vec<u8>], response: &[u8]) {
         || list_ops::valid_arity(command).is_some()
         || hyperloglog::valid_arity(command).is_some()
         || bitmaps::valid_arity(command).is_some()
+        || sort::valid_arity(command).is_some()
         || sorted_sets::valid_arity(command).is_some()
         || vector_sets::valid_arity(command).is_some()
         || collections::valid_arity(command).is_some()
@@ -397,12 +423,19 @@ fn record_write(store: &Store, command: &[Vec<u8>], response: &[u8]) {
 // The caller holds command_gate. Bounded writes under noeviction and volatile
 // policies are staged so an OOM cannot leave partial data or invalidate WATCH.
 fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> Vec<u8> {
+    run_checked(command, store, || {
+        execute_command(command, store, allow_blocking, None)
+    })
+}
+
+/// `execute_checked` for a caller that has its own way to run the command.
+fn run_checked(command: &[Vec<u8>], store: &Store, execute: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
     let settings = store.eviction.settings();
     if !is_mutating(command)
         || settings.maxmemory == 0
         || command[0].eq_ignore_ascii_case(b"CONFIG")
     {
-        let response = execute_command(command, store, allow_blocking, None);
+        let response = execute();
         record_write(store, command, &response);
         return response;
     }
@@ -415,7 +448,7 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
         return cache::set(command, store, settings.maxmemory);
     }
     if settings.policy.is_allkeys() && !importing {
-        let response = execute_command(command, store, allow_blocking, None);
+        let response = execute();
         record_write(store, command, &response);
         if !response.starts_with(b"-") {
             store.eviction.evict(store);
@@ -423,12 +456,14 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
         return response;
     }
 
-    let (before_bytes, before) = {
-        let mut entries = store.entries.lock().unwrap();
-        (entries.logical_bytes_at(Instant::now()), entries.clone())
-    };
+    let (before_bytes, before) = (!lazy_free::defers(command))
+        .then(|| {
+            let mut entries = store.entries.lock().unwrap();
+            (entries.logical_bytes_at(Instant::now()), entries.clone())
+        })
+        .unzip();
     *store.staged_keys.lock().unwrap() = Some(HashSet::new());
-    let response = execute_command(command, store, allow_blocking, None);
+    let response = execute();
     record_write(store, command, &response);
     let after_bytes = store
         .entries
@@ -441,12 +476,14 @@ fn execute_checked(command: &[Vec<u8>], store: &Store, allow_blocking: bool) -> 
             !store.eviction.evict_excluding(store, Some(&command[1]))
         } else {
             after_bytes > settings.maxmemory
-                && after_bytes > before_bytes
+                && before_bytes.is_some_and(|before| after_bytes > before)
                 && (settings.policy == eviction::Policy::NoEviction || !store.eviction.evict(store))
         };
     let changed = store.staged_keys.lock().unwrap().take().unwrap();
     if overflow || failed {
-        *store.entries.lock().unwrap() = before;
+        if let Some(before) = before {
+            *store.entries.lock().unwrap() = before;
+        }
         return if overflow { eviction::oom() } else { response };
     }
     for key in changed {
@@ -469,7 +506,7 @@ fn save_and_publish(store: &Store) -> io::Result<()> {
     if changed_keys.is_empty() {
         return Ok(());
     }
-    if !store.read_only {
+    if !store.read_only() {
         store
             .expiry
             .update(&store.entries.lock().unwrap(), &changed_keys);
@@ -530,6 +567,10 @@ fn serve_replica(
         if client.killed() {
             return Ok(());
         }
+        // The role may have changed since the command was read.
+        if store.read_only() {
+            return stream.write_all(&protocol::error("unknown command"));
+        }
         let snapshot = persistence::encode(&store.entries.lock().unwrap())?;
         let bytes = replication::encode(&snapshot, None)?;
         client.mark_replica();
@@ -546,83 +587,6 @@ fn serve_replica(
         }
     }
     Ok(())
-}
-
-fn follow_primary(address: String, store: Store, password: Option<Vec<u8>>) {
-    loop {
-        let result = (|| -> io::Result<()> {
-            let mut stream = TcpStream::connect(&address)?;
-            stream.set_nodelay(true)?;
-            if let Some(password) = &password {
-                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-                stream.write_all(&protocol::array(&[b"AUTH".to_vec(), password.clone()]))?;
-                let mut reply = [0; 5];
-                stream.read_exact(&mut reply)?;
-                if &reply != b"+OK\r\n" {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "primary authentication failed",
-                    ));
-                }
-                stream.set_read_timeout(None)?;
-                stream.set_write_timeout(None)?;
-            }
-            stream.write_all(b"*1\r\n$8\r\nREPLSYNC\r\n")?;
-            let mut synced = false;
-            loop {
-                let mut length = [0; 8];
-                stream.read_exact(&mut length)?;
-                let size = u64::from_be_bytes(length);
-                if size > replication::MAX_FRAME as u64 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "replica snapshot too large",
-                    ));
-                }
-                let mut bytes = vec![0; size as usize];
-                stream.read_exact(&mut bytes)?;
-                let update = replication::decode(&bytes)?;
-                let _gate = store.command_gate.lock().unwrap();
-                match update {
-                    replication::Update::Full { entries, snapshot } if !synced => {
-                        if let Some(path) = &store.snapshot_path {
-                            persistence::save(path, snapshot)?;
-                        }
-                        store.entries.lock().unwrap().replace(entries);
-                        for item in store.watched_keys.lock().unwrap().values_mut() {
-                            item.revision = item.revision.wrapping_add(1);
-                        }
-                        synced = true;
-                    }
-                    replication::Update::Delta {
-                        changed_keys,
-                        entries,
-                    } if synced => {
-                        store.entries.lock().unwrap().apply_delta(
-                            &changed_keys,
-                            entries,
-                            store.snapshot_path.as_deref(),
-                        )?;
-                        for key in &changed_keys {
-                            invalidate_watch(&store, key);
-                        }
-                    }
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unexpected ReRu replication frame",
-                        ));
-                    }
-                }
-                store.changed.notify_all();
-            }
-        })();
-        if let Err(error) = result {
-            eprintln!("replica link {address}: {error}");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn remove_expired(store: &mut Dataset, key: &[u8]) {
@@ -1028,6 +992,9 @@ fn zpop_command(
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
         }
+        if gate.is_some() && waiter.read_only() {
+            return READONLY_ERROR.to_vec();
+        }
         if waiter.cancelled(options.deadline) {
             return blocking_timeout_reply(probe);
         }
@@ -1090,6 +1057,9 @@ fn blocking_move(
         let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
         if client_killed(probe) {
             return b"*-1\r\n".to_vec();
+        }
+        if gate.is_some() && waiter.read_only() {
+            return READONLY_ERROR.to_vec();
         }
         if waiter.cancelled(deadline) {
             return blocking_timeout_reply(probe);
@@ -1297,6 +1267,12 @@ fn execute_command(
         return command_table::execute(command);
     }
     if command[0].eq_ignore_ascii_case(b"LATENCY") {
+        if command
+            .get(1)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"HISTOGRAM"))
+        {
+            return store.command_stats.histogram(&command[2..]);
+        }
         return store.latency.execute(command);
     }
     if command[0].eq_ignore_ascii_case(b"SLOWLOG") {
@@ -1310,6 +1286,9 @@ fn execute_command(
     }
     if command[0].eq_ignore_ascii_case(b"BGREWRITEAOF") {
         return aof::bgrewrite(command, store);
+    }
+    if command[0].eq_ignore_ascii_case(b"REPLICAOF") {
+        return replication::replicaof(command, store);
     }
     store.eviction.touch(command, store);
     if command[0].eq_ignore_ascii_case(b"INFO") {
@@ -1331,6 +1310,8 @@ fn execute_command(
     } else if let Some(response) = hyperloglog::execute(command, store) {
         response
     } else if let Some(response) = bitmaps::execute(command, store) {
+        response
+    } else if let Some(response) = sort::execute(command, store) {
         response
     } else if let Some(response) = sorted_sets::execute(command, store) {
         response
@@ -1378,7 +1359,14 @@ fn execute_command(
         } else {
             let mut entries = store.entries.lock().unwrap();
             let keys: Vec<_> = entries.keys().cloned().collect();
-            entries.clear();
+            if lazy_free::is_async_flush(command) {
+                let detached = entries.detach();
+                store
+                    .lazy_free
+                    .detach(lazy_free::Detached::Dataset(detached));
+            } else {
+                entries.clear();
+            }
             drop(entries);
             for key in keys {
                 store.eviction.forget(&key);
@@ -1597,6 +1585,9 @@ fn execute_command(
                         if client_killed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
+                        if gate.is_some() && waiter.read_only() {
+                            break READONLY_ERROR.to_vec();
+                        }
                         if waiter.cancelled(deadline) {
                             break blocking_timeout_reply(probe);
                         }
@@ -1644,6 +1635,9 @@ fn execute_command(
                         (blocking && allow_blocking).then(|| store.command_gate.lock().unwrap());
                     if client_killed(probe) {
                         break b"*-1\r\n".to_vec();
+                    }
+                    if gate.is_some() && waiter.read_only() {
+                        break READONLY_ERROR.to_vec();
                     }
                     if waiter.cancelled(options.deadline) {
                         break blocking_timeout_reply(probe);
@@ -1839,6 +1833,10 @@ fn execute_command(
         match parse_xread(command) {
             Err(error) => error,
             Ok(options) => {
+                let blocking = allow_blocking && options.block.is_some();
+                if blocking && connection_closed(probe) {
+                    return b"*-1\r\n".to_vec();
+                }
                 let mut gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
                 let mut entries = store.entries.lock().unwrap();
                 match xread_ids(&mut entries, options.keys, options.ids) {
@@ -1850,11 +1848,7 @@ fn execute_command(
                             }
                             _ => None,
                         };
-                        let blocking = allow_blocking && options.block.is_some();
                         let mut waiter = Waiter::new(store, probe.filter(|_| blocking));
-                        if connection_closed(probe) {
-                            return b"*-1\r\n".to_vec();
-                        }
                         loop {
                             if client_killed(probe) {
                                 break b"*-1\r\n".to_vec();
@@ -1937,6 +1931,12 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
         return Err(protocol::error("Command not allowed inside a transaction"));
     } else if name.eq_ignore_ascii_case(b"CONFIG") {
         eviction::valid_arity(command).unwrap_or(false)
+    } else if name.eq_ignore_ascii_case(b"PUBSUB")
+        && command
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"HELP"))
+    {
+        pubsub::valid_arity(command).unwrap_or(false)
     } else if name.eq_ignore_ascii_case(b"XGROUP") || name.eq_ignore_ascii_case(b"XINFO") {
         stream_groups::valid_arity(command).unwrap_or(false)
     } else if name.eq_ignore_ascii_case(b"ACL") {
@@ -1950,7 +1950,11 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
         Ok(())
     } else {
         let help = connection::client_subcommand_name(command)
-            .or_else(|| stream_groups::help_name(command));
+            .or_else(|| stream_groups::help_name(command))
+            .or_else(|| {
+                command_table::stats_name(command)
+                    .filter(|n| matches!(*n, "pubsub|help" | "config|help"))
+            });
         let lower = help.map_or_else(
             || String::from_utf8_lossy(name).to_ascii_lowercase(),
             str::to_owned,
@@ -1993,7 +1997,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         if command.is_empty() {
             continue;
         }
-        client.record_command(command_table::activity_name(&command));
+        let _command_activity = client.record_command(command_table::activity_name(&command));
         let replies_were_off = session.replies_off();
         let reply_enabled = session.begin_command();
         let is_reply_action = connection::Session::is_reply_action(&command);
@@ -2041,17 +2045,18 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             asking = false;
             watches.clear();
             subscription.reset();
+            client.set_subscribed(false);
             session.reset(&client);
             authenticated = !store.auth.required();
             store
                 .command_stats
-                .record(&command, b"+RESET\r\n", started.elapsed());
+                .record(&command, b"+RESET\r\n", Some(started.elapsed()));
             if reply_enabled || replies_were_off {
                 subscription.write(b"+RESET\r\n")?;
             }
             continue;
         }
-        if command[0].eq_ignore_ascii_case(b"REPLSYNC") && !store.read_only {
+        if command[0].eq_ignore_ascii_case(b"REPLSYNC") && !store.read_only() {
             if command.len() != 1 {
                 stream.write_all(&protocol::error(
                     "wrong number of arguments for 'replsync' command",
@@ -2063,7 +2068,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         if command[0].eq_ignore_ascii_case(b"QUIT") {
             store
                 .command_stats
-                .record(&command, b"+OK\r\n", started.elapsed());
+                .record(&command, b"+OK\r\n", Some(started.elapsed()));
             // QUIT has arity -1 in Redis: extra arguments are ignored.
             if reply_enabled {
                 subscription.write(b"+OK\r\n")?;
@@ -2082,8 +2087,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 subscription.change(&command)?;
             } else {
                 subscription.change(&command)?;
-                store.command_stats.record(&command, b"", started.elapsed());
+                store
+                    .command_stats
+                    .record(&command, b"", Some(started.elapsed()));
             }
+            client.set_subscribed(subscription.active());
             continue;
         }
         if subscription.active() {
@@ -2101,7 +2109,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 started = Instant::now();
                 store
                     .command_stats
-                    .record(&command, &reply, started.elapsed());
+                    .record(&command, &reply, Some(started.elapsed()));
                 if reply_enabled {
                     subscription.write(&reply)?;
                 }
@@ -2171,17 +2179,13 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             }
         } else if let Some(error) = route_error {
             error
-        } else if store.read_only
-            && is_mutating(&command)
-            && !(command[0].eq_ignore_ascii_case(b"CONFIG")
-                && command
-                    .get(1)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(b"SET")))
-        {
+        } else if write_denied(&command, &store) {
+            // An early answer. The role can still change before the command
+            // runs, so every execution path checks again under the gate.
             if transaction.is_some() {
                 transaction_error = true;
             }
-            b"-READONLY You can't write against a read only replica.\r\n".to_vec()
+            READONLY_ERROR.to_vec()
         } else if command[0].eq_ignore_ascii_case(b"WATCH") {
             if command.len() < 2 {
                 transaction_error |= transaction.is_some();
@@ -2238,7 +2242,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     watches.clear();
                     b"-EXECABORT Transaction discarded because of previous errors.\r\n".to_vec()
                 } else {
-                    let _gate = store.command_gate.lock().unwrap();
+                    let _gate = store.lazy_free.lock_gate(&store.command_gate);
                     if client.killed() {
                         break;
                     }
@@ -2254,6 +2258,8 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                     watches.clear();
                     if let Some(error) = route_error {
                         error
+                    } else if queued.iter().any(|command| write_denied(command, &store)) {
+                        b"-EXECABORT Transaction discarded because of: READONLY You can't write against a read only replica.\r\n".to_vec()
                     } else if changed {
                         b"*-1\r\n".to_vec()
                     } else {
@@ -2278,7 +2284,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                             let result = if queued_command[0].eq_ignore_ascii_case(b"AUTH") {
                                 store.auth.authenticate(&queued_command, &mut authenticated)
                             } else if pubsub::is_subscription_command(&queued_command) {
-                                subscription.change_frame(&queued_command)?
+                                let reply = subscription.change_frame(&queued_command)?;
+                                client.set_subscribed(subscription.active());
+                                reply
                             } else if queued_command[0].eq_ignore_ascii_case(b"PING")
                                 && subscription.active()
                             {
@@ -2299,13 +2307,16 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                                 &mut authenticated,
                             ) {
                                 response
+                            } else if write_denied(&queued_command, &store) {
+                                // A queued REPLICAOF demoted the server.
+                                READONLY_ERROR.to_vec()
                             } else {
                                 execute_checked(&queued_command, &store, false)
                             };
                             store.command_stats.record(
                                 &queued_command,
                                 &result,
-                                queued_started.elapsed(),
+                                Some(queued_started.elapsed()),
                             );
                             if session.reply_for(
                                 connection::Session::is_reply_action(&queued_command),
@@ -2382,7 +2393,12 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             }
             response
         } else {
-            let _gate = store.command_gate.lock().unwrap();
+            // Only SORT has work to do before its turn.
+            let prepared = sort::prepare(&command, &store);
+            let ahead = prepared
+                .as_ref()
+                .map_or(Duration::ZERO, |prepared| prepared.elapsed);
+            let _gate = store.lazy_free.lock_gate(&store.command_gate);
             if client.killed() {
                 break;
             }
@@ -2394,11 +2410,15 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                         cluster.route(&command, &store.entries.lock().unwrap(), allow_asking)
                     }) {
                         error
+                    } else if write_denied(&command, &store) {
+                        READONLY_ERROR.to_vec()
+                    } else if let Some(prepared) = prepared {
+                        prepared.finish(&command, &store)
                     } else {
                         execute_checked(&command, &store, true)
                     }
                 });
-            elapsed = Some(started.elapsed());
+            elapsed = Some(ahead + started.elapsed());
             if is_mutating(&command) || hyperloglog::may_update_cache(&command) {
                 if let Err(error) = save_and_publish(&store) {
                     response = misconf(&error);
@@ -2416,9 +2436,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             // The wait inside a blocking command is not execution time, and the
             // two are not measured apart.
             let elapsed = if latency::is_blocking(&command) {
-                Duration::ZERO
+                None
             } else {
-                elapsed.unwrap_or_else(|| started.elapsed())
+                Some(elapsed.unwrap_or_else(|| started.elapsed()))
             };
             store.command_stats.record(&command, &response, elapsed);
         } else if response.starts_with(b"-") {
@@ -2447,6 +2467,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    let started_at = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     const USAGE: &str = "usage: reru [--port PORT] [--bind ADDRESS] [--snapshot FILE] [--appendonly FILE] [--dir DIR] [--dbfilename FILE] [--replicaof HOST PORT] [--requirepass PASSWORD | --requirepass-file FILE] [--masterauth PASSWORD | --masterauth-file FILE] [--maxmemory SIZE] [--maxmemory-policy POLICY] [--maxclients COUNT] [--cluster-node ID@IP:PORT@START-END]... [--cluster-state FILE]";
     if args.len() == 2 && matches!(args[1].as_str(), "--version" | "-V") {
@@ -2546,7 +2567,10 @@ fn main() -> io::Result<()> {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "invalid replica port")
                     })?;
-                replica_of = Some(format!("{value}:{upstream_port}"));
+                replica_of = Some(replication::Upstream {
+                    host: value.to_string(),
+                    port: upstream_port,
+                });
                 index += 1;
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
@@ -2599,6 +2623,7 @@ fn main() -> io::Result<()> {
         HashMap::new()
     };
     let store: Store = Arc::new(SharedStore {
+        started_at,
         bound_address: bound,
         entries: Mutex::new(entries.into()),
         changed: Condvar::new(),
@@ -2608,13 +2633,14 @@ fn main() -> io::Result<()> {
         aof_path,
         rdb: rdb::Persistence::new(rdb_path),
         replicas: Mutex::new(Vec::new()),
-        read_only: replica_of.is_some(),
+        role: replication::Role::new(masterauth.filter(|password| !password.is_empty())),
         watched_keys: Mutex::new(HashMap::new()),
         pending_keys: Mutex::new(HashSet::new()),
         staged_keys: Mutex::new(None),
         eviction: eviction::Eviction::new(maxmemory, maxmemory_policy),
         expiry: expiry::Expiry::default(),
         latency: latency::Monitor::default(),
+        lazy_free: lazy_free::LazyFree::start(),
         slowlog: slowlog::SlowLog::default(),
         command_stats: command_stats::CommandStats::default(),
         clients: Arc::new(clients::Limits::new(maxclients)),
@@ -2630,21 +2656,24 @@ fn main() -> io::Result<()> {
     if let Some(cluster) = &store.cluster {
         cluster.validate_keys(&store.entries.lock().unwrap())?;
     }
-    if !store.read_only {
+    if replica_of.is_none() {
         store.eviction.evict(&store);
         save_and_publish(&store)?;
     }
-    expiry::start(&store)?;
-    if let Some(address) = replica_of {
-        let replica_store = Arc::clone(&store);
-        std::thread::spawn(move || {
-            follow_primary(
-                address,
-                replica_store,
-                masterauth.filter(|password| !password.is_empty()),
-            )
-        });
+    // Take the replica role before the expiry worker starts, so that it never
+    // sees a replica as a primary.
+    if let Some(upstream) = replica_of {
+        let _gate = store.command_gate.lock().unwrap();
+        replication::set_upstream(&store, Some(upstream))?;
     }
+    expiry::start(&store)?;
+    let timeout_store = Arc::clone(&store);
+    std::thread::Builder::new()
+        .name("client-timeouts".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            timeout_store.client_registry.close_idle();
+        })?;
     eprintln!("ReRu listening on {}:{}", bound.ip(), bound.port());
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -2676,4 +2705,109 @@ fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A store without persistence, for unit tests.
+#[cfg(test)]
+fn test_store(maxmemory: usize, lazy_free: lazy_free::LazyFree) -> Store {
+    Arc::new(SharedStore {
+        started_at: Instant::now(),
+        bound_address: "127.0.0.1:0".parse().unwrap(),
+        entries: Mutex::default(),
+        changed: Condvar::new(),
+        waiters: waiters::Queues::default(),
+        command_gate: Mutex::new(()),
+        snapshot_path: None,
+        aof_path: None,
+        rdb: rdb::Persistence::new(None),
+        replicas: Mutex::default(),
+        role: replication::Role::new(None),
+        watched_keys: Mutex::default(),
+        pending_keys: Mutex::default(),
+        staged_keys: Mutex::default(),
+        eviction: eviction::Eviction::new(maxmemory, eviction::Policy::NoEviction),
+        expiry: expiry::Expiry::default(),
+        latency: latency::Monitor::default(),
+        lazy_free,
+        slowlog: slowlog::SlowLog::default(),
+        command_stats: command_stats::CommandStats::default(),
+        clients: Arc::new(clients::Limits::new(8)),
+        client_registry: clients::Registry::default(),
+        aof_rewrite: aof::Rewrite::default(),
+        auth: auth::Settings::new(None),
+        pubsub: pubsub::Hub::default(),
+        cluster: None,
+    })
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use replication::{Update, Upstream};
+
+    fn store() -> Store {
+        test_store(0, lazy_free::LazyFree::start())
+    }
+
+    fn follow(store: &Store, port: u16) {
+        let _gate = store.command_gate.lock().unwrap();
+        // Nothing listens on these ports; only the role matters here.
+        let upstream = Upstream {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        replication::set_upstream(store, Some(upstream)).unwrap();
+    }
+
+    fn string(value: &[u8]) -> HashMap<Vec<u8>, Entry> {
+        let entry = Entry {
+            value: Value::String(value.to_vec()),
+            expires_at: None,
+        };
+        HashMap::from([(b"key".to_vec(), entry)])
+    }
+
+    fn value(store: &Store) -> Vec<u8> {
+        match &store
+            .entries
+            .lock()
+            .unwrap()
+            .get(b"key".as_slice())
+            .unwrap()
+            .value
+        {
+            Value::String(value) => value.clone(),
+            _ => panic!("expected a string"),
+        }
+    }
+
+    #[test]
+    fn decoded_frames_from_a_retired_link_are_not_applied_after_a_b_a() {
+        let store = store();
+        store.entries.lock().unwrap().replace(string(b"kept"));
+        follow(&store, 1);
+        // set_upstream bumps the generation once per change, starting at 0.
+        let first_link = 1;
+        follow(&store, 2);
+        follow(&store, 1);
+
+        let full = || Update::Full {
+            entries: string(b"stale"),
+            snapshot: &[],
+        };
+        let delta = Update::Delta {
+            changed_keys: HashSet::from([b"key".to_vec()]),
+            entries: string(b"stale"),
+        };
+        let mut synced = false;
+        assert!(!replication::apply(&store, first_link, full(), &mut synced).unwrap());
+        let mut synced = true;
+        assert!(!replication::apply(&store, first_link, delta, &mut synced).unwrap());
+        assert_eq!(value(&store), b"kept");
+
+        // The same frame from the current link to the same address applies.
+        let mut synced = false;
+        assert!(replication::apply(&store, 3, full(), &mut synced).unwrap());
+        assert_eq!(value(&store), b"stale");
+    }
 }

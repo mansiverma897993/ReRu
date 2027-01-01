@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Deadline-indexed expiry on primaries. One index record per expiring key keeps
+//! Deadline-indexed expiry on primaries. The worker runs in every process and
+//! idles while the server is a replica. One index record per expiring key keeps
 //! repeated TTL updates from accumulating stale timer records.
 use crate::{mark_evicted, save_and_publish, Entry, Store, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -51,6 +52,11 @@ impl Expiry {
         for (key, entry) in entries {
             index.set(key, next_deadline(entry));
         }
+    }
+
+    /// A replica leaves expiry to its primary and keeps no index.
+    pub fn clear(&self) {
+        *self.index.lock().unwrap() = Index::default();
     }
 
     pub fn indexed_keys(&self) -> usize {
@@ -130,10 +136,9 @@ fn expire_cycle(store: &Store) {
 }
 
 pub fn start(store: &Store) -> io::Result<()> {
-    if store.read_only {
-        return Ok(());
+    if !store.read_only() {
+        store.expiry.rebuild(&store.entries.lock().unwrap());
     }
-    store.expiry.rebuild(&store.entries.lock().unwrap());
     let weak = Arc::downgrade(store);
     std::thread::Builder::new()
         .name("active-expiry".into())
@@ -147,6 +152,9 @@ pub fn start(store: &Store) -> io::Result<()> {
                 let Ok(_gate) = store.command_gate.try_lock() else {
                     continue;
                 };
+                if store.read_only() {
+                    continue;
+                }
                 expire_cycle(&store);
                 // Also retry changes retained after an earlier persistence failure.
                 match save_and_publish(&store) {
