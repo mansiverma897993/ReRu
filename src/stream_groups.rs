@@ -55,7 +55,7 @@ fn number(raw: &[u8]) -> Result<u64> {
         .ok_or_else(|| protocol::error("value is not an integer or out of range"))
 }
 /// Option names are C strings: a NUL terminates the comparison.
-fn cstr_eq(token: &[u8], name: &[u8]) -> bool {
+pub(crate) fn cstr_eq(token: &[u8], name: &[u8]) -> bool {
     token
         .split(|byte| *byte == 0)
         .next()
@@ -182,6 +182,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     let n = command.len();
     Some(match command[0].to_ascii_uppercase().as_slice() {
         b"XGROUP" => match command.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
+            Some(b"HELP") => n == 2,
             Some(b"CREATE" | b"SETID") => n >= 5,
             Some(b"DESTROY") => n == 4,
             Some(b"CREATECONSUMER" | b"DELCONSUMER") => n == 5,
@@ -192,6 +193,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         b"XPENDING" => n == 3 || n >= 6,
         b"XCLAIM" | b"XAUTOCLAIM" => n >= 6,
         b"XINFO" => match command.get(1) {
+            Some(sub) if sub.eq_ignore_ascii_case(b"HELP") => n == 2,
             Some(sub) if sub.eq_ignore_ascii_case(b"GROUPS") => n == 3,
             Some(sub) if sub.eq_ignore_ascii_case(b"CONSUMERS") => n == 4,
             Some(sub) if sub.eq_ignore_ascii_case(b"STREAM") => n >= 3,
@@ -205,6 +207,20 @@ pub fn is_mutating(command: &[Vec<u8>]) -> bool {
     valid_arity(command).is_some()
         && !command[0].eq_ignore_ascii_case(b"XPENDING")
         && !command[0].eq_ignore_ascii_case(b"XINFO")
+        && help_name(command).is_none()
+}
+
+/// Registry name when the command is a stream HELP subcommand.
+pub fn help_name(command: &[Vec<u8>]) -> Option<&'static str> {
+    if !command.get(1)?.eq_ignore_ascii_case(b"HELP") {
+        None
+    } else if command[0].eq_ignore_ascii_case(b"XGROUP") {
+        Some("xgroup|help")
+    } else if command[0].eq_ignore_ascii_case(b"XINFO") {
+        Some("xinfo|help")
+    } else {
+        None
+    }
 }
 fn sub_token(command: &[Vec<u8>]) -> Option<&[u8]> {
     command
@@ -220,10 +236,11 @@ fn known_subcommand(command: &[Vec<u8>]) -> bool {
                 .get(1)
                 .map(|sub| sub.to_ascii_uppercase())
                 .as_deref(),
-            Some(b"CREATE" | b"SETID" | b"DESTROY" | b"CREATECONSUMER" | b"DELCONSUMER")
+            Some(b"HELP" | b"CREATE" | b"SETID" | b"DESTROY" | b"CREATECONSUMER" | b"DELCONSUMER")
         ),
         b"XINFO" => command.get(1).is_some_and(|sub| {
-            sub.eq_ignore_ascii_case(b"STREAM")
+            sub.eq_ignore_ascii_case(b"HELP")
+                || sub.eq_ignore_ascii_case(b"STREAM")
                 || sub.eq_ignore_ascii_case(b"GROUPS")
                 || sub.eq_ignore_ascii_case(b"CONSUMERS")
         }),
@@ -260,7 +277,39 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
     }
     Some(execute_inner(command, store).unwrap_or_else(|error| error))
 }
+
+fn help(lines: &[&str]) -> Vec<u8> {
+    let mut reply = format!("*{}\r\n", lines.len());
+    for line in lines {
+        reply.push('+');
+        reply.push_str(line);
+        reply.push_str("\r\n");
+    }
+    reply.into_bytes()
+}
+
+const XGROUP_HELP: &[&str] = &[
+    "XGROUP HELP",
+    "XGROUP CREATE <key> <group> <id|$> [MKSTREAM] [ENTRIESREAD <n>]",
+    "XGROUP SETID <key> <group> <id|$> [ENTRIESREAD <n>]",
+    "XGROUP DESTROY <key> <group>",
+    "XGROUP CREATECONSUMER <key> <group> <consumer>",
+    "XGROUP DELCONSUMER <key> <group> <consumer>",
+];
+
+const XINFO_HELP: &[&str] = &[
+    "XINFO HELP",
+    "XINFO STREAM <key> [FULL [COUNT <count>]]",
+    "XINFO GROUPS <key>",
+    "XINFO CONSUMERS <key> <group>",
+];
+
 fn execute_inner(c: &[Vec<u8>], store: &Store) -> Result<Vec<u8>> {
+    match help_name(c) {
+        Some("xgroup|help") => return Ok(help(XGROUP_HELP)),
+        Some(_) => return Ok(help(XINFO_HELP)),
+        None => {}
+    }
     match c[0].to_ascii_uppercase().as_slice() {
         b"XGROUP" => group_command(c, store),
         b"XREADGROUP" => read_once(&parse_read(c)?, store),
@@ -407,6 +456,10 @@ pub struct ReadOptions<'a> {
     noack: bool,
 }
 fn parse_read(c: &[Vec<u8>]) -> Result<ReadOptions<'_>> {
+    // XREADGROUP has declared arity -7: fewer arguments is an arity error.
+    if c.len() < 7 {
+        return Err(arity_error(c));
+    }
     let mut group = None;
     let mut consumer = None;
     let mut count = usize::MAX;
@@ -586,12 +639,15 @@ pub fn blocking_read(
     let blocking = options.block.is_some() && options.ids.iter().all(Option::is_none);
     let mut waiter = crate::waiters::Waiter::new(store, Some(probe));
     loop {
-        if probe.disconnected() {
+        if options.block.is_some() && probe.disconnected() {
             return Ok(b"*-1\r\n".to_vec());
         }
         let gate = store.command_gate.lock().unwrap();
         if probe.killed() {
             return Ok(b"*-1\r\n".to_vec());
+        }
+        if waiter.read_only() {
+            return Ok(crate::READONLY_ERROR.to_vec());
         }
         if waiter.cancelled(deadline) {
             return Ok(crate::blocking_timeout_reply(Some(probe)));

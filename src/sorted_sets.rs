@@ -66,16 +66,17 @@ impl SortedSet {
         });
         Some(score)
     }
-    pub fn rank(&self, member: &[u8], reverse: bool) -> Option<usize> {
-        self.get(member)?;
-        if reverse {
+    pub fn rank(&self, member: &[u8], reverse: bool) -> Option<(usize, f64)> {
+        let score = self.get(member)?;
+        let rank = if reverse {
             self.ordered
                 .iter()
                 .rev()
                 .position(|item| item.member == member)
         } else {
             self.ordered.iter().position(|item| item.member == member)
-        }
+        }?;
+        Some((rank, score))
     }
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = (&Vec<u8>, f64)> {
         self.ordered.iter().map(|item| (&item.member, item.score))
@@ -163,7 +164,8 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         Command::Add => command.len() >= 4,
         Command::Increment => command.len() == 4,
         Command::Card => command.len() == 2,
-        Command::Score | Command::Rank | Command::RevRank => command.len() == 3,
+        Command::Score => command.len() == 3,
+        Command::Rank | Command::RevRank => matches!(command.len(), 3 | 4),
         Command::Range | Command::RevRange | Command::RangeByScore | Command::RevRangeByScore => {
             command.len() >= 4
         }
@@ -885,6 +887,13 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
     ) {
         return Some(algebra::execute(kind, command, store));
     }
+    let with_score = matches!(kind, Command::Rank | Command::RevRank) && command.len() == 4;
+    if with_score {
+        let option = command[3].split(|byte| *byte == 0).next().unwrap_or(b"");
+        if !option.eq_ignore_ascii_case(b"WITHSCORE") {
+            return Some(protocol::error("syntax error"));
+        }
+    }
     let key = &command[1];
     let mut entries = store.entries.lock().unwrap();
     remove_expired(&mut entries, key);
@@ -932,7 +941,17 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         Command::Rank | Command::RevRank => {
             let found = scores
                 .and_then(|scores| scores.rank(&command[2], matches!(kind, Command::RevRank)));
-            found.map_or_else(|| b"$-1\r\n".to_vec(), integer)
+            match found {
+                Some((rank, score)) if with_score => {
+                    let mut reply = b"*2\r\n".to_vec();
+                    reply.extend(integer(rank));
+                    reply.extend(protocol::bulk(&score_text(score)));
+                    reply
+                }
+                Some((rank, _)) => integer(rank),
+                None if with_score => b"*-1\r\n".to_vec(),
+                None => b"$-1\r\n".to_vec(),
+            }
         }
         Command::Range
         | Command::RevRange
@@ -1091,8 +1110,8 @@ mod tests {
                 != Ordering::Greater
         }));
         for (rank, (member, score)) in ordered.iter().enumerate() {
-            assert_eq!(set.rank(member, false), Some(rank));
-            assert_eq!(set.rank(member, true), Some(set.len() - rank - 1));
+            assert_eq!(set.rank(member, false), Some((rank, *score)));
+            assert_eq!(set.rank(member, true), Some((set.len() - rank - 1, *score)));
             assert_eq!(set.get(member), Some(*score));
         }
     }

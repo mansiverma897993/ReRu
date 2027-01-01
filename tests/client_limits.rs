@@ -111,11 +111,192 @@ fn runtime_limit_changes_are_atomic_and_do_not_disconnect_existing_clients() {
     assert_eq!(third.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
 }
 
+#[test]
+fn runtime_timeout_defaults_validates_and_releases_idle_client_slots() {
+    let server = Server::start_with(&["--maxclients", "2"]);
+    let mut control = Client::new(&server);
+    assert_eq!(
+        control.call(&[b"CONFIG", b"GET", b"timeout"]),
+        array(vec![
+            Reply::Bulk(Some(b"timeout".to_vec())),
+            Reply::Bulk(Some(b"0".to_vec()))
+        ])
+    );
+    let parse_error =
+        b"ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer";
+    let range_error =
+        b"ERR CONFIG SET failed (possibly related to argument 'timeout') - argument must be between 0 and 2147483647 inclusive";
+    for (value, expected) in [
+        (b"-1".as_slice(), range_error.as_slice()),
+        (b"invalid".as_slice(), parse_error.as_slice()),
+        (b"18446744073709551616".as_slice(), parse_error.as_slice()),
+        (b"2147483648".as_slice(), range_error.as_slice()),
+        (b"\xff".as_slice(), parse_error.as_slice()),
+    ] {
+        assert_eq!(
+            control.call(&[b"CONFIG", b"SET", b"timeout", value]),
+            Reply::Error(expected.to_vec())
+        );
+    }
+    assert_eq!(
+        control.call(&[b"CONFIG", b"GET", b"timeout"]),
+        array(vec![
+            Reply::Bulk(Some(b"timeout".to_vec())),
+            Reply::Bulk(Some(b"0".to_vec()))
+        ])
+    );
+
+    let mut idle = Client::new(&server);
+    assert_eq!(idle.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    assert_eq!(control.call(&[b"CONFIG", b"SET", b"timeout", b"1"]), ok());
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(control.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    }
+    idle.assert_closed();
+    wait_clients(&mut control, 1);
+    let mut replacement = Client::new(&server);
+    assert_eq!(
+        replacement.call(&[b"PING"]),
+        Reply::Simple(b"PONG".to_vec())
+    );
+}
+
+#[test]
+fn timeout_keeps_active_clients_and_subscribers() {
+    let server = Server::start();
+    let mut control = Client::new(&server);
+    assert_eq!(control.call(&[b"CONFIG", b"SET", b"timeout", b"1"]), ok());
+    let mut active = Client::new(&server);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(active.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    }
+
+    let mut subscriber = Client::new(&server);
+    assert_eq!(
+        subscriber.call(&[b"SUBSCRIBE", b"room"]),
+        array(vec![
+            Reply::Bulk(Some(b"subscribe".to_vec())),
+            Reply::Bulk(Some(b"room".to_vec())),
+            integer(1)
+        ])
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        subscriber.call(&[b"PING"]),
+        array(vec![
+            Reply::Bulk(Some(b"pong".to_vec())),
+            Reply::Bulk(Some(Vec::new()))
+        ])
+    );
+}
+
+#[test]
+fn timeout_does_not_close_blocked_clients() {
+    let server = Server::start();
+    let mut control = Client::new(&server);
+    assert_eq!(control.call(&[b"CONFIG", b"SET", b"timeout", b"1"]), ok());
+    let mut blocked = Client::new(&server);
+    blocked.send(&[b"BLPOP", b"queue", b"0"]);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(control.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    }
+    assert_eq!(control.call(&[b"RPUSH", b"queue", b"value"]), integer(1));
+    assert_eq!(
+        blocked.read(),
+        array(vec![
+            Reply::Bulk(Some(b"queue".to_vec())),
+            Reply::Bulk(Some(b"value".to_vec()))
+        ])
+    );
+}
+
+#[test]
+fn timeout_tracks_request_bytes_and_closes_stalled_partial_requests() {
+    let server = Server::start();
+    let mut control = Client::new(&server);
+    assert_eq!(control.call(&[b"CONFIG", b"SET", b"timeout", b"1"]), ok());
+
+    let mut uploading = server.connect().unwrap();
+    uploading.write_all(b"*2\r\n$4\r\nECHO\r\n$5\r\nh").unwrap();
+    for chunk in [b"e".as_slice(), b"l".as_slice(), b"lo\r\n".as_slice()] {
+        std::thread::sleep(Duration::from_millis(450));
+        assert_eq!(control.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+        uploading.write_all(chunk).unwrap();
+    }
+    let mut reply = [0; 11];
+    uploading.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"$5\r\nhello\r\n");
+
+    let mut stalled = server.connect().unwrap();
+    stalled.write_all(b"*2\r\n$4\r\nECHO\r\n$5\r\nh").unwrap();
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(control.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    }
+    let mut byte = [0];
+    assert_eq!(stalled.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn timeout_does_not_close_replica_links() {
+    let primary = Server::start();
+    let mut control = Client::new(&primary);
+    assert_eq!(control.call(&[b"CONFIG", b"SET", b"timeout", b"1"]), ok());
+    let primary_port = primary.port.to_string();
+    let replica = Server::start_with(&["--replicaof", "127.0.0.1", &primary_port]);
+    wait_clients(&mut control, 2);
+    let replica_id = replica_link_id(&mut control);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(control.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
+    }
+    assert_eq!(replica_link_id(&mut control), replica_id);
+    assert_eq!(control.call(&[b"SET", b"replicated", b"value"]), ok());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut reader = Client::new(&replica);
+        if reader.call(&[b"GET", b"replicated"]) == Reply::Bulk(Some(b"value".to_vec())) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replica did not receive the write"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn client_id(client: &mut Client) -> String {
     let Reply::Integer(id) = client.call(&[b"CLIENT", b"ID"]) else {
         panic!("expected integer client ID");
     };
     id.to_string()
+}
+
+fn replica_link_id(client: &mut Client) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Reply::Bulk(Some(list)) = client.call(&[b"CLIENT", b"LIST", b"TYPE", b"REPLICA"])
+        else {
+            panic!("expected replica client list");
+        };
+        if let Some(id) = std::str::from_utf8(&list)
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("id="))
+            })
+        {
+            return id.to_owned();
+        }
+        assert!(Instant::now() < deadline, "replica link was not registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

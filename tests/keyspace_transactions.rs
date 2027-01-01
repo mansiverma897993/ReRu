@@ -494,10 +494,7 @@ fn variadic_commands_report_excess_arguments_inside_exec() {
             &[b"XREVRANGE", b"s", b"+", b"-", b"COUNT"],
             b"ERR wrong number of arguments for 'xrevrange' command",
         ),
-        (
-            &[b"SCAN", b"0", b"MATCH"],
-            b"ERR wrong number of arguments for 'scan' command",
-        ),
+        (&[b"SCAN", b"0", b"MATCH"], b"ERR syntax error"),
         (&[b"HSCAN", b"h", b"0", b"MATCH"], b"ERR syntax error"),
         (&[b"SSCAN", b"s", b"0", b"MATCH"], b"ERR syntax error"),
         (&[b"ZSCAN", b"z", b"0", b"MATCH"], b"ERR syntax error"),

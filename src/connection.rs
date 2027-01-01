@@ -373,7 +373,7 @@ impl Session {
             ),
             (
                 b"role",
-                protocol::bulk(if store.read_only {
+                protocol::bulk(if store.read_only() {
                     b"replica"
                 } else {
                     b"master"

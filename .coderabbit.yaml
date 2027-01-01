@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit gives a first review. An owner still reviews and merges.
+language: en-US
+
+reviews:
+  profile: chill
+  auto_approvals:
+    enabled: false
+  sequence_diagrams: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_usernames:
+      - dependabot[bot]
+  path_filters:
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "**"
+      instructions: |
+        AGENTS.md and CONTRIBUTING.md hold the project rules. Report a finding
+        only when you can name the input or sequence that causes the problem.
+        Do not comment on formatting or lints that rustfmt and Clippy cover.
+        Report files that the linked issue does not need to change.
+    - path: "src/**/*.rs"
+      instructions: |
+        ReRu aims to match Redis 8.10.2 replies, error texts and edge cases.
+        Look first for:
+        - Replies or errors that differ from Redis and are not documented.
+        - Socket or disk waits, and scans of the whole dataset, while the
+          command gate or the dataset lock is held.
+        - Writes that skip the AOF, snapshots, replication, WATCH or expiry.
+        - Client input that can cause a panic or grow memory without a limit.
+        Report any `unsafe` code, async runtime or new dependency. ReRu is a
+        clean-room project, so report code that looks copied from Redis.
+    - path: "tests/**/*.rs"
+      instructions: |
+        Tests must assert exact RESP replies and cover at least one error.
+        Report tests that would still pass without the change, and tests that
+        depend on short sleeps or exact timing.
+    - path: "docs/COMPATIBILITY.md"
+      instructions: |
+        Check that each statement matches the code in this pull request,
+        including the command counts.
+  tools:
+    languagetool:
+      enabled: false

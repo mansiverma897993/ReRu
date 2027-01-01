@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
     for _ in 0..MAX_COMMANDS_PER_INPUT {
         match protocol::read_command(&mut reader) {
             Ok(Some(args)) => {
-                assert!(!args.is_empty(), "parser returned an empty command");
+                // `*0` and `*-1` frames are valid and give an empty command.
                 assert!(
                     args.len() <= MAX_ARGS,
                     "parser accepted {} arguments, over MAX_ARGS",

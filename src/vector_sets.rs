@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Redis vector-set milestone: bounded FP32/Q8 storage and exact linear search.
-use crate::{mark_modified, protocol, remove_expired, Entry, Store, Value};
+use crate::{invalidate_watch, mark_modified, protocol, remove_expired, Entry, Store, Value};
 use std::collections::HashMap;
 
 pub const MAX_DIMENSIONS: usize = 65_536;
@@ -14,6 +14,8 @@ pub enum Quantization {
 #[derive(Clone)]
 pub struct Vector {
     pub input: Vec<f32>,
+    /// Text set by VSETATTR. Empty means no attribute, as in Redis.
+    pub attribute: Vec<u8>,
     normalized: Vec<f32>,
     q8: Vec<i8>,
     norm: f32,
@@ -21,7 +23,7 @@ pub struct Vector {
 }
 
 impl Vector {
-    fn new(input: Vec<f32>, quantization: Quantization) -> Self {
+    pub fn new(input: Vec<f32>, quantization: Quantization) -> Self {
         let norm = input
             .iter()
             .map(|v| f64::from(*v) * f64::from(*v))
@@ -44,6 +46,7 @@ impl Vector {
         };
         Self {
             input,
+            attribute: Vec::new(),
             normalized,
             q8,
             norm,
@@ -81,18 +84,36 @@ impl VectorSet {
         }
     }
 
+    /// Adds a member, or replaces its vector and keeps its attribute.
     pub fn insert(&mut self, member: Vec<u8>, input: Vec<f32>) -> bool {
-        let vector = Vector::new(input, self.quantization);
-        self.members.insert(member, vector).is_none()
+        let mut vector = Vector::new(input, self.quantization);
+        if let Some(old) = self.members.get_mut(&member) {
+            vector.attribute = std::mem::take(&mut old.attribute);
+            *old = vector;
+            return false;
+        }
+        self.members.insert(member, vector);
+        true
+    }
+
+    pub fn has_attributes(&self) -> bool {
+        self.members
+            .values()
+            .any(|vector| !vector.attribute.is_empty())
     }
 
     pub fn estimated_bytes(&self) -> usize {
         self.members
             .iter()
             .map(|(member, vector)| {
+                let attribute = match vector.attribute.len() {
+                    0 => 0,
+                    len => len.saturating_add(16),
+                };
                 member
                     .len()
                     .saturating_add(vector.input.len().saturating_mul(9))
+                    .saturating_add(attribute)
                     .saturating_add(80)
             })
             .sum()
@@ -175,8 +196,10 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         Some(command.len() == 2)
     } else if name.eq_ignore_ascii_case(b"VEMB") {
         Some(command.len() == 3 || command.len() == 4)
-    } else if name.eq_ignore_ascii_case(b"VREM") {
+    } else if name.eq_ignore_ascii_case(b"VREM") || name.eq_ignore_ascii_case(b"VGETATTR") {
         Some(command.len() == 3)
+    } else if name.eq_ignore_ascii_case(b"VSETATTR") {
+        Some(command.len() == 4)
     } else if name.eq_ignore_ascii_case(b"VSIM") {
         Some(command.len() >= 4)
     } else {
@@ -185,7 +208,9 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
 }
 
 pub fn is_mutating(command: &[Vec<u8>]) -> bool {
-    command[0].eq_ignore_ascii_case(b"VADD") || command[0].eq_ignore_ascii_case(b"VREM")
+    command[0].eq_ignore_ascii_case(b"VADD")
+        || command[0].eq_ignore_ascii_case(b"VREM")
+        || command[0].eq_ignore_ascii_case(b"VSETATTR")
 }
 
 pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
@@ -318,6 +343,29 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             mark_modified(store, key);
         }
         integer(usize::from(removed))
+    } else if command[0].eq_ignore_ascii_case(b"VSETATTR") {
+        let vector = match entries.get_mut(key) {
+            Some(Entry {
+                value: Value::VectorSet(set),
+                ..
+            }) => set.members.get_mut(&command[2]),
+            _ => None,
+        };
+        let found = vector.is_some();
+        match vector {
+            Some(vector) if vector.attribute != command[3] => {
+                vector.attribute = command[3].clone();
+                mark_modified(store, key);
+            }
+            // Nothing to write out, but Redis 8.10.2 fails a WATCH here too.
+            _ => invalidate_watch(store, key),
+        }
+        integer(usize::from(found))
+    } else if command[0].eq_ignore_ascii_case(b"VGETATTR") {
+        match set.and_then(|set| set.members.get(&command[2])) {
+            Some(vector) if !vector.attribute.is_empty() => protocol::bulk(&vector.attribute),
+            _ => b"$-1\r\n".to_vec(),
+        }
     } else {
         match similarity(command, set) {
             Ok(value) => value,

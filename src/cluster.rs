@@ -576,18 +576,16 @@ fn parse_node(spec: &str) -> io::Result<Node> {
     })
 }
 
+/// What stands in the first braces of a key. If it is not empty, it alone
+/// decides the slot.
+pub(crate) fn hash_tag(key: &[u8]) -> Option<&[u8]> {
+    let start = key.iter().position(|&byte| byte == b'{')? + 1;
+    let end = key[start..].iter().position(|&byte| byte == b'}')?;
+    (end > 0).then(|| &key[start..start + end])
+}
+
 pub(crate) fn key_slot(key: &[u8]) -> u16 {
-    let hash_input = key
-        .iter()
-        .position(|&byte| byte == b'{')
-        .and_then(|start| {
-            key[start + 1..]
-                .iter()
-                .position(|&byte| byte == b'}')
-                .filter(|&end| end > 0)
-                .map(|end| &key[start + 1..start + 1 + end])
-        })
-        .unwrap_or(key);
+    let hash_input = hash_tag(key).unwrap_or(key);
     let mut crc = 0u16;
     for &byte in hash_input {
         crc ^= u16::from(byte) << 8;

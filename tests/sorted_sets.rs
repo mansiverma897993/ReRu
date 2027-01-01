@@ -11,6 +11,73 @@ fn values(bytes: &[&[u8]]) -> Reply {
     array(bytes.iter().map(|value| bulk(value)).collect())
 }
 
+#[test]
+fn rank_withscore_returns_rank_and_score_or_null_array() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"ZADD", b"board", b"-1.5", b"a\0", b"-1.5", b"b", b"8", b"c"]),
+        integer(3)
+    );
+    assert_eq!(c.call(&[b"SET", b"string", b"value"]), ok());
+
+    for (command, rank) in [(b"ZRANK".as_slice(), 0), (b"ZREVRANK".as_slice(), 2)] {
+        assert_eq!(c.call(&[command, b"board", b"a\0"]), integer(rank));
+        for option in [b"wItHsCoRe".as_slice(), b"WITHSCORE\0suffix"] {
+            assert_eq!(
+                c.call(&[command, b"board", b"a\0", option]),
+                array(vec![integer(rank), bulk(b"-1.5")])
+            );
+        }
+        for (key, member) in [
+            (b"board".as_slice(), b"unknown".as_slice()),
+            (b"absent", b"a\0"),
+        ] {
+            assert_eq!(c.call(&[command, key, member]), Reply::Bulk(None));
+            assert_eq!(
+                c.call(&[command, key, member, b"WITHSCORE"]),
+                Reply::Array(None)
+            );
+        }
+        assert_eq!(
+            c.call(&[command, b"string", b"a\0", b"WITHSCORE"]),
+            Reply::Error(
+                b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec()
+            )
+        );
+        assert_eq!(
+            c.call(&[command, b"string", b"a\0", b"WITHSCORES"]),
+            Reply::Error(b"ERR syntax error".to_vec())
+        );
+    }
+}
+
+#[test]
+fn rank_withscore_executes_inside_a_transaction() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"MULTI"]), ok());
+    for command in [
+        [b"ZADD".as_slice(), b"board", b"25", b"ben"].as_slice(),
+        &[b"ZRANK", b"board", b"ben", b"WITHSCORE"],
+        &[b"ZREVRANK", b"board", b"ben", b"WITHSCORE"],
+        &[b"ZRANK", b"board", b"absent", b"WITHSCORE"],
+        &[b"ZREVRANK", b"board", b"ben", b"WITHSCORES"],
+    ] {
+        assert_eq!(c.call(command), queued());
+    }
+    assert_eq!(
+        c.call(&[b"EXEC"]),
+        array(vec![
+            integer(1),
+            array(vec![integer(0), bulk(b"25")]),
+            array(vec![integer(0), bulk(b"25")]),
+            Reply::Array(None),
+            Reply::Error(b"ERR syntax error".to_vec()),
+        ])
+    );
+}
+
 fn scan_page(reply: Reply) -> (Vec<u8>, Vec<Reply>) {
     let Reply::Array(Some(mut parts)) = reply else {
         panic!("expected two-part scan reply");

@@ -14,6 +14,28 @@ fn error(value: &[u8]) -> Reply {
     Reply::Error(value.to_vec())
 }
 
+fn nil() -> Reply {
+    Reply::Bulk(None)
+}
+
+fn eventually(mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < until, "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Runs `command` while `watcher` watches its key. Returns the reply, and
+/// whether the watcher's transaction failed because of it.
+fn call_watched(client: &mut Client, watcher: &mut Client, command: &[&[u8]]) -> (Reply, bool) {
+    assert_eq!(watcher.call(&[b"WATCH", command[1]]), ok());
+    let reply = client.call(command);
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"PING"]), queued());
+    (reply, watcher.call(&[b"EXEC"]) == Reply::Array(None))
+}
+
 #[test]
 fn vector_create_query_update_remove_and_errors_match_redis() {
     let server = common::Server::start();
@@ -363,4 +385,391 @@ fn redis_rdb_export_rejects_vectors_explicitly() {
     assert!(!dir.join("vector.rdb").exists());
     drop(server);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attributes_are_stored_as_given_and_removed_by_an_empty_string() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a\0", b"{}"]), integer(0));
+    assert_eq!(c.call(&[b"VGETATTR", b"v", b"a\0"]), nil());
+    assert_eq!(c.call(&[b"EXISTS", b"v"]), integer(0));
+    for member in [b"a\0".as_slice(), b"b"] {
+        assert_eq!(
+            c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", member]),
+            integer(1)
+        );
+        assert_eq!(c.call(&[b"VGETATTR", b"v", member]), nil());
+    }
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"missing", b"{}"]), integer(0));
+    assert_eq!(c.call(&[b"VGETATTR", b"v", b"missing"]), nil());
+    assert_eq!(c.call(&[b"VCARD", b"v"]), integer(2));
+    // Redis does not check the JSON either.
+    for text in [
+        br#"{"year":1999}"#.as_slice(),
+        b"not json",
+        br#"{"year":"#,
+        b"12",
+        b"\0\x01\r\n\xff",
+    ] {
+        assert_eq!(c.call(&[b"VSETATTR", b"v", b"a\0", text]), integer(1));
+        assert_eq!(c.call(&[b"VGETATTR", b"v", b"a\0"]), bulk(text));
+        assert_eq!(c.call(&[b"VGETATTR", b"v", b"b"]), nil());
+    }
+    // The second round has nothing to remove and still replies 1.
+    for _ in 0..2 {
+        assert_eq!(c.call(&[b"vsetattr", b"v", b"a\0", b""]), integer(1));
+        assert_eq!(c.call(&[b"vgetattr", b"v", b"a\0"]), nil());
+    }
+}
+
+#[test]
+fn attribute_commands_reject_wrong_types_and_wrong_arity() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"SET", b"s", b"x"]), ok());
+    for command in [
+        &[b"VSETATTR".as_slice(), b"s", b"a", b"{}"][..],
+        &[b"VGETATTR", b"s", b"a"],
+    ] {
+        assert_eq!(
+            c.call(command),
+            error(b"WRONGTYPE Operation against a key holding the wrong kind of value")
+        );
+    }
+    for command in [
+        &[b"VSETATTR".as_slice(), b"v", b"a"][..],
+        &[b"VSETATTR", b"v", b"a", b"{}", b"more"],
+        &[b"VGETATTR", b"v"],
+        &[b"VGETATTR", b"v", b"a", b"more"],
+    ] {
+        let name = String::from_utf8_lossy(command[0]);
+        let expected = format!("ERR wrong number of arguments for '{name}' command");
+        assert_eq!(c.call(command), error(expected.as_bytes()));
+        assert_eq!(c.call(&[b"MULTI"]), ok());
+        assert!(matches!(c.call(command), Reply::Error(_)));
+        assert_eq!(
+            c.call(&[b"EXEC"]),
+            error(b"EXECABORT Transaction discarded because of previous errors.")
+        );
+    }
+}
+
+#[test]
+fn attributes_follow_vadd_vrem_rename_and_copy() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    let add = |c: &mut Client, key: &[u8], x: &[u8], y: &[u8]| {
+        c.call(&[b"VADD", key, b"VALUES", b"2", x, y, b"a"])
+    };
+    assert_eq!(add(&mut c, b"v", b"1", b"0"), integer(1));
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b"one"]), integer(1));
+    assert_eq!(add(&mut c, b"v", b"0", b"1"), integer(0));
+    assert_eq!(
+        c.call(&[b"VEMB", b"v", b"a"]),
+        array(vec![bulk(b"0"), bulk(b"1")])
+    );
+    assert_eq!(c.call(&[b"VGETATTR", b"v", b"a"]), bulk(b"one"));
+
+    assert_eq!(c.call(&[b"RENAME", b"v", b"renamed"]), ok());
+    assert_eq!(c.call(&[b"VGETATTR", b"v", b"a"]), nil());
+    assert_eq!(c.call(&[b"COPY", b"renamed", b"copy"]), integer(1));
+    assert_eq!(c.call(&[b"VGETATTR", b"copy", b"a"]), bulk(b"one"));
+    assert_eq!(c.call(&[b"VSETATTR", b"copy", b"a", b"two"]), integer(1));
+    assert_eq!(c.call(&[b"VGETATTR", b"renamed", b"a"]), bulk(b"one"));
+
+    assert_eq!(
+        c.call(&[b"VADD", b"copy", b"VALUES", b"2", b"1", b"0", b"b"]),
+        integer(1)
+    );
+    assert_eq!(c.call(&[b"VREM", b"copy", b"a"]), integer(1));
+    assert_eq!(c.call(&[b"VGETATTR", b"copy", b"a"]), nil());
+    assert_eq!(add(&mut c, b"copy", b"0", b"1"), integer(1));
+    assert_eq!(c.call(&[b"VGETATTR", b"copy", b"a"]), nil());
+}
+
+#[test]
+fn attributes_run_in_transactions_and_touch_watch() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", b"a"]),
+        integer(1)
+    );
+    assert_eq!(c.call(&[b"MULTI"]), ok());
+    for command in [
+        &[b"VSETATTR".as_slice(), b"v", b"a", b"one"][..],
+        &[b"VGETATTR", b"v", b"a"],
+        &[b"VSETATTR", b"v", b"a", b""],
+        &[b"VGETATTR", b"v", b"a"],
+    ] {
+        assert_eq!(c.call(command), queued());
+    }
+    assert_eq!(
+        c.call(&[b"EXEC"]),
+        array(vec![integer(1), bulk(b"one"), integer(1), nil()])
+    );
+    // Redis 8.10.2 fails a WATCH on every VSETATTR, even if nothing changed.
+    let set = b"VSETATTR".as_slice();
+    for (command, reply, touched) in [
+        (&[set, b"v", b"a", b"one"][..], integer(1), true),
+        (&[set, b"v", b"a", b"one"], integer(1), true),
+        (&[set, b"v", b"a", b""], integer(1), true),
+        (&[set, b"v", b"a", b""], integer(1), true),
+        (&[set, b"v", b"missing", b"one"], integer(0), true),
+        (&[set, b"missing", b"a", b"one"], integer(0), true),
+        (&[b"VGETATTR", b"v", b"a"], nil(), false),
+    ] {
+        assert_eq!(
+            call_watched(&mut c, &mut watcher, command),
+            (reply, touched),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn attributes_count_as_memory_and_roll_back_on_oom() {
+    let server =
+        common::Server::start_with(&["--maxmemory", "240", "--maxmemory-policy", "noeviction"]);
+    let mut c = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    let usage = |c: &mut Client| match c.call(&[b"MEMORY", b"USAGE", b"v"]) {
+        Reply::Integer(bytes) => bytes,
+        reply => panic!("unexpected reply {reply:?}"),
+    };
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", b"a"]),
+        integer(1)
+    );
+    let plain = usage(&mut c);
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", &[b'x'; 40]]), integer(1));
+    let long = usage(&mut c);
+    assert!(long >= plain + 40, "{plain} to {long}");
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b"short"]), integer(1));
+    assert_eq!(usage(&mut c), long - 35);
+
+    let (reply, touched) = call_watched(
+        &mut c,
+        &mut watcher,
+        &[b"VSETATTR", b"v", b"a", &[b'x'; 180]],
+    );
+    assert!(matches!(reply, Reply::Error(e) if e.starts_with(b"OOM ")));
+    assert!(!touched);
+    assert_eq!(c.call(&[b"VGETATTR", b"v", b"a"]), bulk(b"short"));
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b""]), integer(1));
+    assert_eq!(usage(&mut c), plain);
+}
+
+#[test]
+fn attributes_survive_restart_and_rewrite_and_stay_removed() {
+    for mode in ["--snapshot", "--appendonly"] {
+        let path = common::temp_path("reru-vector-attributes", ".data");
+        let filename = path.to_str().unwrap();
+        {
+            let server = common::Server::start_with(&[mode, filename]);
+            let mut c = Client::new(&server);
+            for member in [b"kept".as_slice(), b"never", b"removed"] {
+                assert_eq!(
+                    c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", member]),
+                    integer(1)
+                );
+            }
+            assert_eq!(
+                c.call(&[b"VADD", b"f32", b"VALUES", b"2", b"1", b"0", b"a", b"NOQUANT"]),
+                integer(1)
+            );
+            for (key, member, text) in [
+                (
+                    b"v".as_slice(),
+                    b"kept".as_slice(),
+                    b"{\"n\":1}\0".as_slice(),
+                ),
+                (b"v", b"removed", b"gone soon"),
+                (b"v", b"removed", b""),
+                (b"f32", b"a", b"first"),
+                (b"f32", b"a", b"second"),
+            ] {
+                assert_eq!(c.call(&[b"VSETATTR", key, member, text]), integer(1));
+            }
+        }
+        // The first start replays what the commands wrote, the second one what
+        // the rewrite left.
+        for start in 0..2 {
+            let server = common::Server::start_with(&[mode, filename]);
+            let mut c = Client::new(&server);
+            assert_eq!(c.call(&[b"VCARD", b"v"]), integer(3));
+            for (key, member, expected) in [
+                (b"v".as_slice(), b"kept".as_slice(), bulk(b"{\"n\":1}\0")),
+                (b"v", b"never", nil()),
+                (b"v", b"removed", nil()),
+                (b"f32", b"a", bulk(b"second")),
+            ] {
+                assert_eq!(
+                    c.call(&[b"VGETATTR", key, member]),
+                    expected,
+                    "{mode}, start {start}"
+                );
+            }
+            if mode == "--appendonly" && start == 0 {
+                assert_eq!(
+                    c.call(&[b"BGREWRITEAOF"]),
+                    Reply::Simple(b"Background append only file rewriting started".to_vec())
+                );
+                eventually(|| {
+                    let Reply::Bulk(Some(info)) = c.call(&[b"INFO", b"persistence"]) else {
+                        panic!("missing INFO")
+                    };
+                    String::from_utf8(info)
+                        .unwrap()
+                        .contains("aof_rewrites:1\r\n")
+                });
+                let rewritten = std::fs::read(&path).unwrap();
+                assert!(!rewritten.windows(9).any(|bytes| bytes == b"gone soon"));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("bak"));
+    }
+}
+
+#[test]
+fn sets_without_attributes_keep_the_old_snapshot_format() {
+    // What a build without attributes writes for VADD v VALUES 2 1 0 a.
+    let old = [
+        b"RERUSNP1".as_slice(),
+        &1u64.to_be_bytes(),
+        &1u64.to_be_bytes(),
+        b"v",
+        &u64::MAX.to_be_bytes(),
+        &[10],
+        &2u64.to_be_bytes(),
+        &[0],
+        &1u64.to_be_bytes(),
+        &1u64.to_be_bytes(),
+        b"a",
+        &8u64.to_be_bytes(),
+        &1f32.to_le_bytes(),
+        &0f32.to_le_bytes(),
+    ]
+    .concat();
+    let path = common::temp_path("reru-vector-old", ".snap");
+    std::fs::write(&path, &old).unwrap();
+    let server = common::Server::start_with(&["--snapshot", path.to_str().unwrap()]);
+    let mut c = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"VEMB", b"v", b"a"]),
+        array(vec![bulk(b"1"), bulk(b"0")])
+    );
+    assert_eq!(c.call(&[b"VGETATTR", b"v", b"a"]), nil());
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b"{}"]), integer(1));
+    assert_ne!(std::fs::read(&path).unwrap(), old);
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b""]), integer(1));
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    drop(server);
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(path.with_extension("bak"));
+}
+
+#[test]
+fn replicas_follow_attribute_changes_and_refuse_writes() {
+    let primary = common::Server::start();
+    let mut c = Client::new(&primary);
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", b"a"]),
+        integer(1)
+    );
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b"first"]), integer(1));
+    let port = primary.port.to_string();
+    let replica = common::Server::start_with(&["--replicaof", "127.0.0.1", &port]);
+    let mut r = Client::new(&replica);
+    let get = [b"VGETATTR".as_slice(), b"v", b"a"];
+    eventually(|| r.call(&get) == bulk(b"first"));
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b"second"]), integer(1));
+    eventually(|| r.call(&get) == bulk(b"second"));
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"a", b""]), integer(1));
+    eventually(|| r.call(&get) == nil());
+    assert_eq!(r.call(&[b"VCARD", b"v"]), integer(1));
+    assert_eq!(
+        r.call(&[b"VSETATTR", b"v", b"a", b"third"]),
+        error(b"READONLY You can't write against a read only replica.")
+    );
+}
+
+#[test]
+fn attributes_match_redis_reference() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let port = port.parse().unwrap();
+    let server = common::Server::start();
+    let mut ours = [Client::new(&server), Client::new(&server)];
+    let mut redis = [Client::on_port(port), Client::on_port(port)];
+    if redis[0].call(&[b"COMMAND", b"INFO", b"VSETATTR"]) == array(vec![nil()]) {
+        return; // Vector sets came with Redis 8.
+    }
+    let (v, moved, string, missing) = (
+        b"reru-diff:attributes".as_slice(),
+        b"reru-diff:attributes:moved".as_slice(),
+        b"reru-diff:attributes:string".as_slice(),
+        b"reru-diff:attributes:missing".as_slice(),
+    );
+    let reset = [b"DEL".as_slice(), v, moved, string, missing];
+    redis[0].call(&reset);
+    // Compare the replies, and which calls fail a WATCH on the key.
+    for command in [
+        &[b"VSETATTR".as_slice(), missing, b"a", b"{}"][..],
+        &[b"VGETATTR", missing, b"a"],
+        &[b"VADD", v, b"VALUES", b"2", b"1", b"0", b"a"],
+        &[b"VADD", v, b"VALUES", b"2", b"0", b"1", b"b"],
+        &[b"VGETATTR", v, b"a"],
+        &[b"VSETATTR", v, b"missing", b"{}"],
+        &[b"VGETATTR", v, b"missing"],
+        &[b"VSETATTR", v, b"a", br#"{"year":1999}"#],
+        &[b"VSETATTR", v, b"a", br#"{"year":1999}"#],
+        &[b"VGETATTR", v, b"a"],
+        &[b"VSETATTR", v, b"a", br#"{"year":"#],
+        &[b"VGETATTR", v, b"a"],
+        &[b"VSETATTR", v, b"a", b"\0\x01\r\n\xff"],
+        &[b"VGETATTR", v, b"a"],
+        &[b"VADD", v, b"VALUES", b"2", b"1", b"1", b"a"],
+        &[b"VGETATTR", v, b"a"],
+        &[b"RENAME", v, moved],
+        &[b"VGETATTR", moved, b"a"],
+        &[b"VGETATTR", v, b"a"],
+        &[b"VREM", moved, b"a"],
+        &[b"VGETATTR", moved, b"a"],
+        &[b"VADD", moved, b"VALUES", b"2", b"1", b"1", b"a"],
+        &[b"VGETATTR", moved, b"a"],
+        &[b"VSETATTR", moved, b"a", b""],
+        &[b"VSETATTR", moved, b"a", b"12"],
+        &[b"VSETATTR", moved, b"a", b""],
+        &[b"VGETATTR", moved, b"a"],
+    ] {
+        let [client, watcher] = &mut ours;
+        let actual = call_watched(client, watcher, command);
+        let [client, watcher] = &mut redis;
+        assert_eq!(
+            actual,
+            call_watched(client, watcher, command),
+            "{command:?}"
+        );
+    }
+    for command in [
+        &[b"SET".as_slice(), string, b"x"][..],
+        &[b"VSETATTR", string, b"a", b"{}"],
+        &[b"VGETATTR", string, b"a"],
+        &[b"VSETATTR", moved, b"a"],
+        &[b"VSETATTR", moved, b"a", b"{}", b"more"],
+        &[b"VGETATTR", moved],
+        &[b"VGETATTR", moved, b"a", b"more"],
+        &[b"MULTI"],
+        &[b"VSETATTR", moved, b"a", b"queued"],
+        &[b"VGETATTR", moved, b"a"],
+        &[b"EXEC"],
+    ] {
+        assert_eq!(ours[0].call(command), redis[0].call(command), "{command:?}");
+    }
+    redis[0].call(&reset);
 }

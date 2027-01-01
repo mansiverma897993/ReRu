@@ -127,6 +127,7 @@ const COMMANDS: &[&str] = &[
     "info",
     "keys",
     "lastsave",
+    "latency|histogram",
     "latency|history",
     "latency|latest",
     "latency|reset",
@@ -135,6 +136,7 @@ const COMMANDS: &[&str] = &[
     "linsert",
     "llen",
     "lmove",
+    "lmovem",
     "lpop",
     "lpos",
     "lpush",
@@ -171,6 +173,7 @@ const COMMANDS: &[&str] = &[
     "reset",
     "rename",
     "renamenx",
+    "replicaof",
     "restore",
     "rpop",
     "rpoplpush",
@@ -199,6 +202,8 @@ const COMMANDS: &[&str] = &[
     "smembers",
     "smismember",
     "smove",
+    "sort",
+    "sort_ro",
     "spop",
     "srandmember",
     "srem",
@@ -220,7 +225,9 @@ const COMMANDS: &[&str] = &[
     "vcard",
     "vdim",
     "vemb",
+    "vgetattr",
     "vrem",
+    "vsetattr",
     "vsim",
     "watch",
     "xack",
@@ -232,9 +239,11 @@ const COMMANDS: &[&str] = &[
     "xgroup|createconsumer",
     "xgroup|delconsumer",
     "xgroup|destroy",
+    "xgroup|help",
     "xgroup|setid",
     "xinfo|consumers",
     "xinfo|groups",
+    "xinfo|help",
     "xinfo|stream",
     "xlen",
     "xread",
@@ -302,7 +311,8 @@ fn metadata(name: &str) -> Metadata {
         | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
         | "keys" => 2,
         "vcard" | "vdim" => 2,
-        "vrem" => 3,
+        "vrem" | "vgetattr" => 3,
+        "vsetattr" => 4,
         "vemb" => -3,
         "vadd" => -5,
         "vsim" => -4,
@@ -321,16 +331,18 @@ fn metadata(name: &str) -> Metadata {
         "restore" => -4,
         "zincrby" => 4,
         "client" | "config" | "acl" | "xgroup" | "xinfo" | "cluster" | "latency"
-        | "latency|reset" | "object" | "memory" | "slowlog" => -2,
+        | "latency|histogram" | "latency|reset" | "object" | "memory" | "slowlog" => -2,
         "client|unblock" => -3,
-        "slowlog|get" | "slowlog|len" | "slowlog|reset" => 2,
+        "slowlog|get" => -2,
+        "slowlog|len" | "slowlog|reset" => 2,
         "config|get" | "memory|usage" => -3,
         "config|set" => -4,
-        "acl|whoami" => 2,
+        "acl|whoami" | "xgroup|help" | "xinfo|help" => 2,
         "auth" | "pubsub" | "client|list" | "getex" | "lpop" | "rpop" | "hrandfield" | "spop"
         | "srandmember" | "zpopmin" | "zpopmax" | "pfadd" | "pfcount" | "pfmerge" | "scan"
         | "touch" | "mget" | "del" | "unlink" | "exists" | "watch" | "sunion" | "sinter"
-        | "sdiff" | "bitcount" | "bitfield" | "bitfield_ro" | "command|info" => -2,
+        | "sdiff" | "sort" | "sort_ro" | "bitcount" | "bitfield" | "bitfield_ro"
+        | "command|info" => -2,
         "set" | "mset" | "msetnx" | "lcs" | "client|kill" => -3,
         "setex" | "psetex" | "setrange" | "setbit" | "xgroup|destroy" => 4,
         "hset" | "hmset" | "zadd" => -4,
@@ -343,7 +355,7 @@ fn metadata(name: &str) -> Metadata {
         | "bzpopmin" | "bzpopmax" => -3,
         "subscribe" | "psubscribe" => -2,
         "lmpop" | "zmpop" => -4,
-        "blmpop" | "bzmpop" => -5,
+        "blmpop" | "bzmpop" | "lmovem" => -5,
         "bitop" => -4,
         "bitpos" => -3,
         "xgroup|create" => -5,
@@ -372,6 +384,7 @@ fn metadata(name: &str) -> Metadata {
         "publish" => 3,
         "getbit" => 3,
         "llen" => 2,
+        "replicaof" => 3,
         _ => crate::arrays::arity(name.as_bytes())
             .unwrap_or_else(|| panic!("missing command arity metadata: {name}")),
     };
@@ -385,12 +398,15 @@ fn metadata(name: &str) -> Metadata {
         | "config|get" | "config|resetstat" | "config|set" | "discard" | "dbsize" | "echo"
         | "exec" | "flushall" | "flushdb" | "hello" | "info" | "keys" | "lastsave" | "multi"
         | "object" | "ping" | "pubsub" | "punsubscribe" | "psubscribe" | "publish" | "quit"
-        | "randomkey" | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
-        | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
-        | "latency|latest" | "latency|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop"
-        | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard"
-        | "zdiff" | "zinter" | "zunion" | "memory" => (0, 0, 0),
-        "copy" | "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush"
+        | "randomkey" | "replicaof" | "reset" | "save" | "scan" | "select" | "subscribe"
+        | "time" | "unwatch" | "unsubscribe" | "xread" | "xreadgroup" | "latency"
+        | "latency|history" | "latency|latest" | "latency|reset" | "slowlog" | "slowlog|get"
+        | "slowlog|len" | "slowlog|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop"
+        | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff"
+        | "zinter" | "zunion" | "memory" | "xgroup|help" | "xinfo|help" | "latency|histogram" => {
+            (0, 0, 0)
+        }
+        "copy" | "rename" | "renamenx" | "smove" | "lmove" | "lmovem" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),
         "sunionstore" | "sinterstore" | "sdiffstore" => (1, -1, 1),
@@ -423,22 +439,47 @@ fn metadata(name: &str) -> Metadata {
     }
 }
 
-pub(crate) fn activity_name(command: &[Vec<u8>]) -> &'static str {
-    static NAMES: LazyLock<HashMap<&'static str, bool>> = LazyLock::new(|| {
-        let mut names = HashMap::new();
-        for &name in COMMANDS.iter().chain(&[
-            "pubsub|channels",
-            "pubsub|numpat",
-            "pubsub|numsub",
-            "replsync",
-        ]) {
-            if let Some((root, _)) = name.split_once('|') {
-                names.insert(root, true);
-            }
-            names.entry(name).or_insert(false);
+/// ReRu's internal replica handshake: shown as client activity, not a command.
+const REPLICA_SYNC: &str = "replsync";
+
+/// Command and subcommand names, with `true` for containers of subcommands.
+static NAMES: LazyLock<HashMap<&'static str, bool>> = LazyLock::new(|| {
+    let mut names = HashMap::new();
+    for &name in COMMANDS.iter().chain(&[
+        "pubsub|channels",
+        "pubsub|numpat",
+        "pubsub|numsub",
+        REPLICA_SYNC,
+    ]) {
+        if let Some((root, _)) = name.split_once('|') {
+            names.insert(root, true);
         }
-        names
-    });
+        names.entry(name).or_insert(false);
+    }
+    names
+});
+
+pub(crate) fn stats_names() -> impl Iterator<Item = &'static str> {
+    NAMES.keys().copied().filter(|name| *name != REPLICA_SYNC)
+}
+
+/// The `INFO commandstats` row for a command. A container without a subcommand
+/// has its own row; an unknown name or subcommand has none, as in Redis.
+pub(crate) fn stats_name(command: &[Vec<u8>]) -> Option<&'static str> {
+    match activity_name(command) {
+        "NULL" if command.len() == 1 => {
+            let root = String::from_utf8_lossy(&command[0]).to_ascii_lowercase();
+            NAMES
+                .get_key_value(root.as_str())
+                .filter(|(_, is_container)| **is_container)
+                .map(|(name, _)| *name)
+        }
+        "NULL" | REPLICA_SYNC => None,
+        name => Some(name),
+    }
+}
+
+pub(crate) fn activity_name(command: &[Vec<u8>]) -> &'static str {
     let mut name = [0u8; 64];
     let root_len = command[0].len();
     if root_len >= name.len() || command[0].contains(&b'|') {
@@ -555,6 +596,24 @@ pub(crate) fn queued_arity(command: &[Vec<u8>]) -> Option<bool> {
     })
 }
 
+/// Like `queued_arity`, but checks a subcommand against its own arity.
+pub(crate) fn violates_declared_arity(command: &[Vec<u8>]) -> bool {
+    let Some(name) = stats_name(command) else {
+        return false;
+    };
+    let arity = match name {
+        // PUBSUB subcommands have no metadata entry of their own.
+        "pubsub|numpat" => 2,
+        "pubsub|channels" | "pubsub|numsub" => -2,
+        name => metadata(name).arity,
+    };
+    if arity > 0 {
+        command.len() != arity as usize
+    } else {
+        command.len() < arity.unsigned_abs() as usize
+    }
+}
+
 /// Resolve Cluster keys from the fixed positions advertised by COMMAND INFO.
 /// Commands with dynamic key positions need their own argument parser.
 pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
@@ -583,10 +642,13 @@ pub(crate) fn key_indices(command: &[Vec<u8>]) -> Option<Vec<usize>> {
         // The migration handler validates slot ownership and returns NOKEY
         // when the source lacks the key, even while the slot is migrating.
         "migrate" => return Some(Vec::new()),
-        "georadius" | "georadiusbymember" => {
+        "georadius" | "georadiusbymember" | "sort" => {
             command.get(1)?;
             let mut indices = vec![1];
-            indices.extend(crate::geo::store_key_index(command));
+            indices.extend(
+                crate::geo::store_key_index(command)
+                    .or_else(|| crate::sort::store_key_index(command)),
+            );
             return Some(indices);
         }
         "lmpop" | "zmpop" | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zunion"
@@ -722,9 +784,24 @@ mod tests {
     }
 
     #[test]
+    fn every_stats_name_resolves_to_itself_and_has_an_arity() {
+        for name in stats_names() {
+            let command: Vec<Vec<u8>> = name
+                .split('|')
+                .map(|part| part.to_ascii_uppercase().into_bytes())
+                .collect();
+            assert_eq!(stats_name(&command), Some(name));
+            // Metadata lookup panics for a name without an arity.
+            violates_declared_arity(&command);
+        }
+        assert_eq!(stats_name(&[b"REPLSYNC".to_vec()]), None);
+    }
+
+    #[test]
     fn redis_documented_arity_and_key_position_examples_are_correct() {
         for (name, expected) in [
             ("lmove", (5, 1, 2, 1)),
+            ("lmovem", (-5, 1, 2, 1)),
             ("linsert", (5, 1, 1, 1)),
             ("hexists", (3, 1, 1, 1)),
             ("zcount", (4, 1, 1, 1)),
@@ -749,6 +826,8 @@ mod tests {
             ("renamenx", (3, 1, 2, 1)),
             ("copy", (-3, 1, 2, 1)),
             ("smove", (4, 1, 2, 1)),
+            ("sort", (-2, 1, 1, 1)),
+            ("sort_ro", (-2, 1, 1, 1)),
             ("zrangestore", (-5, 1, 2, 1)),
             ("dbsize", (1, 0, 0, 0)),
             ("randomkey", (1, 0, 0, 0)),
@@ -756,6 +835,7 @@ mod tests {
             ("lcs", (-3, 1, 2, 1)),
             ("memory", (-2, 0, 0, 0)),
             ("memory|usage", (-3, 2, 2, 1)),
+            ("latency|histogram", (-2, 0, 0, 0)),
         ] {
             let actual = metadata(name);
             assert_eq!(
@@ -787,5 +867,17 @@ mod tests {
         check(&[b"MEMORY", b"USAGE", b"key", b"SAMPLES", b"5"], &[2]);
         check(&[b"CLUSTER", b"KEYSLOT", b"a"], &[]);
         check(&[b"LCS", b"a", b"b", b"IDX", b"WITHMATCHLEN"], &[1, 2]);
+        check(&[b"SORT", b"STORE", b"DESC"], &[1]);
+        check(
+            &[b"SORT", b"a", b"STORE", b"b", b"ALPHA", b"STORE", b"c"],
+            &[1, 6],
+        );
+        check(
+            &[b"SORT", b"a", b"LIMIT", b"STORE", b"x", b"STORE", b"b"],
+            &[1, 6],
+        );
+        check(&[b"SORT", b"a", b"GET", b"STORE", b"STORE", b"b"], &[1, 5]);
+        check(&[b"SORT", b"a", b"STORE"], &[1]);
+        check(&[b"SORT_RO", b"a", b"STORE", b"b"], &[1]);
     }
 }

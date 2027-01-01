@@ -171,3 +171,220 @@ fn repeated_block_and_disconnect_releases_client_threads() {
     wait_for_one_client(&mut observer);
     assert_eq!(observer.call(&[b"PING"]), Reply::Simple(b"PONG".to_vec()));
 }
+
+fn request(args: &[&[u8]]) -> Vec<u8> {
+    let mut request = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        request.extend(format!("${}\r\n", arg.len()).as_bytes());
+        request.extend(*arg);
+        request.extend(b"\r\n");
+    }
+    request
+}
+
+fn wait_until_blocked(observer: &mut Client) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Reply::Bulk(Some(info)) = observer.call(&[b"INFO", b"clients"]) else {
+            panic!("INFO clients did not return a bulk string");
+        };
+        if String::from_utf8(info)
+            .unwrap()
+            .contains("blocked_clients:1\r\n")
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the client did not block");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Block, send another command while blocked, then close. The unread command
+/// sits in front of the close in the socket.
+fn block_then_send_and_disconnect(server: &Server, observer: &mut Client, args: &[&[u8]]) {
+    let mut socket = blocked(server, args);
+    wait_until_blocked(observer);
+    socket
+        .write_all(&request(&[b"RPUSH", b"after-close", b"ran"]))
+        .unwrap();
+    disconnect(socket);
+}
+
+#[test]
+fn unread_commands_do_not_hide_a_disconnect_from_list_and_sorted_set_waiters() {
+    let server = Server::start();
+    let mut writer = Client::new(&server);
+    for command in [
+        vec![b"BLPOP".as_slice(), b"list", b"0"],
+        vec![b"BRPOP".as_slice(), b"list", b"0"],
+        vec![b"BLMPOP".as_slice(), b"0", b"1", b"list", b"LEFT"],
+        vec![
+            b"BLMOVE".as_slice(),
+            b"list",
+            b"destination",
+            b"LEFT",
+            b"RIGHT",
+            b"0",
+        ],
+    ] {
+        block_then_send_and_disconnect(&server, &mut writer, &command);
+        wait_for_one_client(&mut writer);
+        assert_eq!(writer.call(&[b"RPUSH", b"list", b"job"]), integer(1));
+        assert_eq!(writer.call(&[b"LPOP", b"list"]), bulk(b"job"));
+        assert_eq!(writer.call(&[b"LLEN", b"destination"]), integer(0));
+    }
+    for command in [
+        vec![b"BZPOPMIN".as_slice(), b"zset", b"0"],
+        vec![b"BZPOPMAX".as_slice(), b"zset", b"0"],
+        vec![b"BZMPOP".as_slice(), b"0", b"1", b"zset", b"MIN"],
+    ] {
+        block_then_send_and_disconnect(&server, &mut writer, &command);
+        wait_for_one_client(&mut writer);
+        assert_eq!(writer.call(&[b"ZADD", b"zset", b"1", b"job"]), integer(1));
+        assert_eq!(
+            writer.call(&[b"ZPOPMIN", b"zset"]),
+            array(vec![bulk(b"job"), bulk(b"1")])
+        );
+    }
+    // Commands behind the blocked one must not run after the client has gone.
+    assert_eq!(writer.call(&[b"EXISTS", b"after-close"]), integer(0));
+}
+
+#[test]
+fn unread_commands_do_not_hide_a_disconnect_from_stream_waiters() {
+    let server = Server::start();
+    let mut writer = Client::new(&server);
+    assert_eq!(
+        writer.call(&[b"XGROUP", b"CREATE", b"stream", b"group", b"0", b"MKSTREAM"]),
+        ok()
+    );
+    block_then_send_and_disconnect(
+        &server,
+        &mut writer,
+        &[
+            b"XREADGROUP",
+            b"GROUP",
+            b"group",
+            b"dead",
+            b"BLOCK",
+            b"0",
+            b"STREAMS",
+            b"stream",
+            b">",
+        ],
+    );
+    wait_for_one_client(&mut writer);
+    assert_eq!(
+        writer.call(&[b"XADD", b"stream", b"1-0", b"field", b"value"]),
+        bulk(b"1-0")
+    );
+    let Reply::Array(Some(pending)) = writer.call(&[b"XPENDING", b"stream", b"group"]) else {
+        panic!("expected an XPENDING summary");
+    };
+    assert_eq!(pending[0], integer(0));
+    assert_eq!(writer.call(&[b"EXISTS", b"after-close"]), integer(0));
+}
+
+#[test]
+fn commands_sent_while_blocked_run_in_order_after_the_reply() {
+    let server = Server::start();
+    let mut writer = Client::new(&server);
+    // The larger batch is more than the server keeps while a client is blocked.
+    for (count, payload) in [(500, 10), (40, 60_000)] {
+        let mut worker = Client::new(&server);
+        worker.send(&[b"BLPOP", b"queue", b"0"]);
+        wait_until_blocked(&mut writer);
+        let value = vec![b'x'; payload];
+        let sender = std::thread::spawn(move || {
+            for index in 0..count {
+                worker.send(&[b"ECHO", format!("{index}:").as_bytes()]);
+                worker.send(&[b"SET", b"value", &value]);
+            }
+            worker
+        });
+        // Let the server see part of the batch before the wait ends.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(writer.call(&[b"RPUSH", b"queue", b"job"]), integer(1));
+        let mut worker = sender.join().unwrap();
+        assert_eq!(worker.read(), array(vec![bulk(b"queue"), bulk(b"job")]));
+        for index in 0..count {
+            assert_eq!(worker.read(), bulk(format!("{index}:").as_bytes()));
+            assert_eq!(worker.read(), ok());
+        }
+    }
+}
+
+#[test]
+fn a_blocked_client_that_keeps_sending_does_not_stall_others() {
+    let server = Server::start();
+    let mut observer = Client::new(&server);
+    for command in [
+        vec![b"BLPOP".as_slice(), b"queue", b"0"],
+        vec![
+            b"XREAD".as_slice(),
+            b"BLOCK",
+            b"0",
+            b"STREAMS",
+            b"s",
+            b"0-0",
+        ],
+    ] {
+        let mut socket = blocked(&server, &command);
+        wait_until_blocked(&mut observer);
+        socket.set_nodelay(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
+        let sender = std::thread::spawn(move || {
+            socket
+                .write_all(b"*2\r\n$4\r\nECHO\r\n$900000\r\n")
+                .unwrap();
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                socket.write_all(b"x").unwrap();
+                // Slower than the server reads, but faster than its read timeout.
+                let next = Instant::now() + Duration::from_micros(300);
+                while Instant::now() < next {
+                    std::hint::spin_loop();
+                }
+            }
+            socket
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // A stalled server exceeds the client's two-second read timeout.
+        for _ in 0..50 {
+            assert_eq!(observer.call(&[b"GET", b"key"]), Reply::Bulk(None));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        disconnect(sender.join().unwrap());
+        wait_for_one_client(&mut observer);
+    }
+}
+
+#[test]
+fn input_kept_for_a_blocked_client_is_bounded() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let server = Server::start();
+    let mut observer = Client::new(&server);
+    let mut socket = blocked(&server, &[b"BLPOP", b"queue", b"0"]);
+    wait_until_blocked(&mut observer);
+    socket
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    // Sending stops once the server's buffer and the socket buffers are full.
+    let chunk = vec![b'\n'; 64 * 1024];
+    let mut sent = 0;
+    while sent < LIMIT {
+        match socket.write(&chunk) {
+            Ok(count) => sent += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(sent < LIMIT, "the server kept reading while blocked");
+}

@@ -5,8 +5,9 @@ mod common;
 
 use client::{array, integer, ok, queued, Client, Reply};
 use std::fs;
-use std::net::TcpListener;
+use std::net::TcpStream;
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 const FIRST_ID: &str = "1111111111111111111111111111111111111111";
 
@@ -115,14 +116,111 @@ fn legacy_geo_store_routes_source_and_destination_keys() {
     assert_eq!(c.call(&[b"ZCARD", b"{bar}out"]), integer(1));
 }
 
+#[test]
+fn sort_store_routes_source_and_destination_keys() {
+    let (a, _b) = pair();
+    let mut c = Client::new(&a);
+    assert_eq!(
+        c.call(&[b"RPUSH", b"{bar}list", b"2", b"1", b"3"]),
+        integer(3)
+    );
+    let mut query: Vec<&[u8]> = vec![b"SORT", b"{bar}list", b"DESC", b"STORE", b"{foo}out"];
+    assert_eq!(
+        c.call(&query),
+        Reply::Error(b"CROSSSLOT Keys in request don't hash to the same slot".to_vec())
+    );
+    *query.last_mut().unwrap() = b"{bar}out";
+    assert_eq!(c.call(&query), integer(3));
+    assert_eq!(
+        c.call(&[b"LINDEX", b"{bar}out", b"0"]),
+        Reply::Bulk(Some(b"3".to_vec()))
+    );
+    for name in [b"SORT".as_slice(), b"SORT_RO"] {
+        assert!(
+            matches!(c.call(&[name, b"{foo}list"]), Reply::Error(message) if message.starts_with(b"MOVED "))
+        );
+    }
+}
+
+#[test]
+fn sort_patterns_have_to_stay_in_the_slot_of_the_key() {
+    let (a, _b) = pair();
+    let mut c = Client::new(&a);
+    assert_eq!(c.call(&[b"RPUSH", b"{bar}list", b"1", b"2"]), integer(2));
+    assert_eq!(
+        c.call(&[b"MSET", b"{bar}w_1", b"4", b"{bar}w_2", b"3"]),
+        ok()
+    );
+    let denied = |option: &str| {
+        Reply::Error(
+            format!(
+                "ERR {option} option of SORT denied in Cluster mode when keys formed by the \
+                 pattern may be in different slots."
+            )
+            .into_bytes(),
+        )
+    };
+    let values = |values: &[&str]| {
+        let bulk = |value: &&str| Reply::Bulk(Some(value.as_bytes().to_vec()));
+        array(values.iter().map(bulk).collect())
+    };
+    for name in [b"SORT".as_slice(), b"SORT_RO"] {
+        let mut sort = |options: &[&[u8]]| c.call(&[&[name, b"{bar}list"], options].concat());
+        // Only a complete hash tag in front of the `*` keeps all keys together.
+        for pattern in [
+            b"w_*".as_slice(),
+            b"bar*",
+            b"*{bar}",
+            b"{bar*}",
+            b"{bar*",
+            b"{}{bar}*",
+            b"{foo}{bar}*",
+            b"w_*->{bar}",
+        ] {
+            assert_eq!(sort(&[b"BY", pattern]), denied("BY"), "{pattern:?}");
+            assert_eq!(sort(&[b"GET", pattern]), denied("GET"), "{pattern:?}");
+        }
+        assert_eq!(sort(&[b"BY", b"{bar}w_*"]), values(&["2", "1"]));
+        assert_eq!(sort(&[b"GET", b"{bar}w_*"]), values(&["4", "3"]));
+        assert_eq!(sort(&[b"DESC", b"GET", b"#"]), values(&["2", "1"]));
+        // Without a `*` nothing is looked up. BY takes any such pattern, but
+        // GET still wants the slot of the key.
+        assert_eq!(sort(&[b"BY", b"nosort"]), values(&["1", "2"]));
+        assert_eq!(sort(&[b"GET", b"plain"]), denied("GET"));
+        assert_eq!(
+            sort(&[b"GET", b"plain{bar}"]),
+            array(vec![Reply::Bulk(None), Reply::Bulk(None)])
+        );
+        // Options are read from left to right, and the first error counts.
+        assert_eq!(sort(&[b"BY", b"w_*", b"NOPE"]), denied("BY"));
+        assert_eq!(
+            sort(&[b"NOPE", b"BY", b"w_*"]),
+            Reply::Error(b"ERR syntax error".to_vec())
+        );
+    }
+}
+
 const SECOND_ID: &str = "2222222222222222222222222222222222222222";
 
+/// Cluster nodes must know both ports before they start, so they cannot use
+/// `--port 0`. Take ports below the range that the system hands out for it.
+///
+/// Check a port by connecting, not by binding it. On macOS, a server that another
+/// test starts at that moment can inherit the bound socket and keep the port.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 10_000;
+    // Keep test processes that run at the same time well apart.
+    let start = (std::process::id() % 100) as u16 * 100;
+    loop {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(offset < COUNT, "no free port for a cluster node");
+        let port = FIRST + (start + offset) % COUNT;
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 fn pair() -> (common::Server, common::Server) {
@@ -228,6 +326,14 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
         );
         assert_eq!(
             source.call(&[b"VADD", b"{bar}:vector", b"VALUES", b"2", b"1", b"0", b"m"]),
+            integer(1)
+        );
+        assert_eq!(
+            source.call(&[b"VADD", b"{bar}:attr", b"VALUES", b"2", b"1", b"0", b"m"]),
+            integer(1)
+        );
+        assert_eq!(
+            source.call(&[b"VSETATTR", b"{bar}:attr", b"m", b"{\"n\":1}\0"]),
             integer(1)
         );
         assert!(matches!(
@@ -455,6 +561,7 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
             b"{bar}:hash",
             b"{bar}:zset",
             b"{bar}:vector",
+            b"{bar}:attr",
             b"{bar}:stream",
         ] {
             assert_eq!(
@@ -536,6 +643,10 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
             dest.call(&[b"TYPE", b"{bar}:vector"]),
             Reply::Simple(b"vectorset".to_vec())
         );
+        assert_eq!(
+            dest.call(&[b"VGETATTR", b"{bar}:attr", b"m"]),
+            Reply::Bulk(Some(b"{\"n\":1}\0".to_vec()))
+        );
         assert_eq!(dest.call(&[b"XLEN", b"{bar}:stream"]), integer(1));
     }
     {
@@ -558,6 +669,10 @@ fn live_slot_migration_preserves_binary_keys_ttl_and_restart_topology() {
         assert_eq!(
             dest.call(&[b"TYPE", b"{bar}:vector"]),
             Reply::Simple(b"vectorset".to_vec())
+        );
+        assert_eq!(
+            dest.call(&[b"VGETATTR", b"{bar}:attr", b"m"]),
+            Reply::Bulk(Some(b"{\"n\":1}\0".to_vec()))
         );
         assert_eq!(dest.call(&[b"XLEN", b"{bar}:stream"]), integer(1));
     }
@@ -641,6 +756,14 @@ fn static_nodes_route_keys_and_reject_cross_slot_writes() {
     assert_eq!(
         right.call(&[b"OBJECT", b"REFCOUNT", b"bar"]),
         Reply::Error(format!("MOVED 5061 {left_endpoint}").into_bytes())
+    );
+    assert_eq!(
+        left.call(&[b"LMOVEM", b"bar", b"foo", b"LEFT", b"LEFT"]),
+        Reply::Error(b"CROSSSLOT Keys in request don't hash to the same slot".to_vec())
+    );
+    assert_eq!(
+        left.call(&[b"LMOVEM", b"{bar}:from", b"{bar}:to", b"LEFT", b"LEFT"]),
+        Reply::Array(None)
     );
     assert_eq!(
         left.call(&[b"LCS", b"bar", b"foo"]),
@@ -827,4 +950,30 @@ fn persisted_keys_outside_the_local_slots_are_rejected() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("persisted dataset contains a key outside local cluster slots"));
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn commandstats_counts_redirects_as_rejected_calls() {
+    let (a, _b) = configured_pair(&[], &[]);
+    let mut client = Client::new(&a);
+    for (command, prefix) in [
+        (&[b"GET".as_slice(), b"foo"][..], b"MOVED ".as_slice()),
+        (&[b"MGET", b"foo", b"bar"], b"CROSSSLOT "),
+    ] {
+        let reply = client.call(command);
+        assert!(
+            matches!(&reply, Reply::Error(message) if message.starts_with(prefix)),
+            "{reply:?}"
+        );
+    }
+    let Reply::Bulk(Some(report)) = client.call(&[b"INFO", b"commandstats"]) else {
+        panic!("expected an INFO report")
+    };
+    let report = String::from_utf8(report).unwrap();
+    for name in ["get", "mget"] {
+        let row = format!(
+            "cmdstat_{name}:calls=0,usec=0,usec_per_call=0.00,rejected_calls=1,failed_calls=0\r\n"
+        );
+        assert!(report.contains(&row), "{report}");
+    }
 }

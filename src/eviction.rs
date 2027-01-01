@@ -130,6 +130,12 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     })
 }
 
+fn timeout_config_error(reason: &str) -> Vec<u8> {
+    protocol::error(&format!(
+        "CONFIG SET failed (possibly related to argument 'timeout') - {reason}"
+    ))
+}
+
 pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     // Redis 7 accepts INFO <section> [<section> ...]; `all`, `everything`, and
     // `default` keep their meaning as aliases for the full report.
@@ -145,8 +151,34 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             .iter()
             .any(|section| section.eq_ignore_ascii_case(name))
     };
+    // Redis leaves commandstats and latencystats out of the default report.
+    let opted_in = |name: &[u8]| {
+        sections.iter().any(|section| {
+            [name, b"all", b"everything"]
+                .iter()
+                .any(|name| section.eq_ignore_ascii_case(name))
+        })
+    };
     let mut report = String::new();
-    // Redis emits clients, memory, persistence, stats, then keyspace.
+    // Redis emits server, clients, memory, persistence, stats, commandstats,
+    // latencystats, then keyspace.
+    if wanted(b"server") {
+        let uptime = store.started_at.elapsed().as_secs();
+        let mode = if store.cluster.is_some() {
+            "cluster"
+        } else {
+            "standalone"
+        };
+        report.push_str(&format!(
+            "# Server\r\nreru_version:{}\r\nredis_mode:{mode}\r\nos:{}\r\narch_bits:{}\r\nprocess_id:{}\r\ntcp_port:{}\r\nuptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\n\r\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            usize::BITS,
+            std::process::id(),
+            store.bound_address.port(),
+            uptime / 86_400,
+        ));
+    }
     if wanted(b"clients") {
         report.push_str(&store.clients.info(store.client_registry.blocked_count()));
     }
@@ -181,15 +213,20 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         ));
         report.push_str(&store.clients.stats());
     }
+    if opted_in(b"commandstats") {
+        report.push_str(&store.command_stats.info());
+    }
+    if opted_in(b"latencystats") {
+        end_section(&mut report);
+        report.push_str(&store.command_stats.latency_info());
+    }
     if wanted(b"keyspace") {
         let now = Instant::now();
         let summary = {
             let entries = store.entries.lock().unwrap();
             keyspace_summary(&entries, now)
         };
-        if !report.is_empty() && !report.ends_with("\r\n\r\n") {
-            report.push_str("\r\n");
-        }
+        end_section(&mut report);
         report.push_str("# Keyspace\r\n");
         if summary.keys > 0 {
             report.push_str(&format!(
@@ -199,6 +236,13 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         }
     }
     protocol::bulk(report.as_bytes())
+}
+
+/// Leave a blank line before the next section.
+fn end_section(report: &mut String) {
+    if !report.is_empty() && !report.ends_with("\r\n\r\n") {
+        report.push_str("\r\n");
+    }
 }
 
 struct KeyspaceSummary {
@@ -250,6 +294,7 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         store.eviction.evicted_keys.store(0, Ordering::Relaxed);
         store.expiry.reset_stats();
         store.clients.reset_stats();
+        store.command_stats.reset();
         return b"+OK\r\n".to_vec();
     }
     let settings = store.eviction.settings();
@@ -272,6 +317,10 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 store.clients.maximum().to_string(),
             ),
             (
+                b"timeout".as_slice(),
+                store.client_registry.timeout().to_string(),
+            ),
+            (
                 b"maxmemory-policy".as_slice(),
                 settings.policy.name().to_string(),
             ),
@@ -287,6 +336,8 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 b"slowlog-log-slower-than".as_slice(),
                 store.slowlog.threshold_us().to_string(),
             ),
+            (b"port".as_slice(), store.bound_address.port().to_string()),
+            (b"bind".as_slice(), store.bound_address.ip().to_string()),
         ] {
             if command[2..]
                 .iter()
@@ -322,12 +373,17 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     let mut updated = settings;
     let mut maxclients = store.clients.maximum();
+    let mut timeout = store.client_registry.timeout();
     let mut latency_threshold_ms = store.latency.threshold_ms();
     let mut slowlog_threshold_us = store.slowlog.threshold_us();
     let mut slowlog_max_len = store.slowlog.max_len();
     for pair in command[2..].as_chunks::<2>().0 {
+        let is_timeout = pair[0].eq_ignore_ascii_case(b"timeout");
         let value = match std::str::from_utf8(&pair[1]) {
             Ok(value) => value,
+            Err(_) if is_timeout => {
+                return timeout_config_error("argument couldn't be parsed into an integer");
+            }
             Err(_) => return protocol::error("Invalid CONFIG value"),
         };
         if pair[0].eq_ignore_ascii_case(b"maxmemory") {
@@ -345,6 +401,17 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
                 Some(value) => value,
                 None => return protocol::error("Invalid maxclients value"),
             };
+        } else if is_timeout {
+            let value = match value.parse::<i64>() {
+                Ok(value) => value,
+                Err(_) => {
+                    return timeout_config_error("argument couldn't be parsed into an integer");
+                }
+            };
+            if !(0..=i32::MAX as i64).contains(&value) {
+                return timeout_config_error("argument must be between 0 and 2147483647 inclusive");
+            }
+            timeout = value as u64;
         } else if pair[0].eq_ignore_ascii_case(b"latency-monitor-threshold") {
             latency_threshold_ms = match value.parse::<u64>() {
                 Ok(value) => value,
@@ -366,6 +433,7 @@ pub fn execute_config(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     store.eviction.update(updated, store);
     store.clients.set_maximum(maxclients);
+    store.client_registry.set_timeout(timeout);
     store.latency.set_threshold_ms(latency_threshold_ms);
     store.slowlog.set_threshold_us(slowlog_threshold_us);
     store.slowlog.set_max_len(slowlog_max_len);
@@ -434,13 +502,20 @@ impl Eviction {
         self.accesses.lock().unwrap().remove(key);
     }
 
-    pub fn touch(&self, command: &[Vec<u8>], store: &Store) {
+    /// Whether reads have to be recorded for a policy that may need them.
+    pub fn tracks_access(&self) -> bool {
         let settings = self.settings();
-        if settings.maxmemory == 0 || settings.policy == Policy::NoEviction || command.len() < 2 {
+        settings.maxmemory != 0 && settings.policy != Policy::NoEviction
+    }
+
+    pub fn touch(&self, command: &[Vec<u8>], store: &Store) {
+        if !self.tracks_access() || command.len() < 2 {
             return;
         }
         let name = &command[0];
-        let keys: Vec<&Vec<u8>> = if let Some(destination) = crate::geo::store_key_index(command) {
+        let destination =
+            crate::geo::store_key_index(command).or_else(|| crate::sort::store_key_index(command));
+        let keys: Vec<&Vec<u8>> = if let Some(destination) = destination {
             vec![&command[1], &command[destination]]
         } else if name.eq_ignore_ascii_case(b"LCS") {
             command[1..command.len().min(3)].iter().collect()
@@ -525,6 +600,7 @@ impl Eviction {
             || name.eq_ignore_ascii_case(b"ZRANGESTORE")
             || name.eq_ignore_ascii_case(b"GEOSEARCHSTORE")
             || name.eq_ignore_ascii_case(b"LMOVE")
+            || name.eq_ignore_ascii_case(b"LMOVEM")
             || name.eq_ignore_ascii_case(b"RPOPLPUSH")
             || name.eq_ignore_ascii_case(b"BLMOVE")
             || name.eq_ignore_ascii_case(b"BRPOPLPUSH")
@@ -559,25 +635,31 @@ impl Eviction {
             vec![&command[1]]
         };
         let entries = store.entries.lock().unwrap();
-        let mut accesses = self.accesses.lock().unwrap();
         let now = Instant::now();
         for key in keys {
             if entries
                 .get(key)
                 .is_some_and(|entry| entry.expires_at.is_none_or(|at| at.at > now))
             {
-                let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-                let access = accesses.entry(key.clone()).or_insert(Access {
-                    last_access: tick,
-                    last_write: 0,
-                    frequency: 0,
-                    last_decay: now,
-                });
-                access.frequency = access.decayed_frequency(now).saturating_add(1);
-                access.last_decay = now;
-                access.last_access = tick;
+                self.record_access(key, now);
             }
         }
+    }
+
+    /// A read of a live key. `touch` finds the keys among the arguments; a
+    /// command that reads others records them itself.
+    pub fn record_access(&self, key: &[u8], now: Instant) {
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut accesses = self.accesses.lock().unwrap();
+        let access = accesses.entry(key.to_vec()).or_insert(Access {
+            last_access: tick,
+            last_write: 0,
+            frequency: 0,
+            last_decay: now,
+        });
+        access.frequency = access.decayed_frequency(now).saturating_add(1);
+        access.last_decay = now;
+        access.last_access = tick;
     }
 
     pub fn evict(&self, store: &Store) -> bool {
@@ -586,7 +668,7 @@ impl Eviction {
 
     pub fn evict_excluding(&self, store: &Store, protected: Option<&[u8]>) -> bool {
         let settings = self.settings();
-        if store.read_only || settings.maxmemory == 0 || settings.policy == Policy::NoEviction {
+        if store.read_only() || settings.maxmemory == 0 || settings.policy == Policy::NoEviction {
             return true;
         }
         let mut entries = store.entries.lock().unwrap();

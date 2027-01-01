@@ -3,10 +3,14 @@
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
-# Cache the dependency build layer separately from the source.
-RUN mkdir src && printf 'fn main() {}' > src/main.rs && cargo build --release && rm -rf src
+# Cache the dependency build layer separately from the source. Cargo.toml names
+# the benchmark, so its file must exist even though the image does not build it.
+RUN mkdir src benches \
+    && printf 'fn main() {}' | tee src/main.rs > benches/core.rs \
+    && cargo build --locked --release \
+    && rm -rf src
 COPY src ./src
-RUN touch src/main.rs && cargo build --release
+RUN touch src/main.rs && cargo build --locked --release
 
 FROM debian:bookworm-slim AS runtime
 RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin reru

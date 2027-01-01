@@ -10,6 +10,13 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- Nonblocking stream reads no longer probe the client socket; blocking XREAD
+  checks for disconnects outside the command gate and dataset lock.
+- `UNLINK`, `FLUSHDB ASYNC`, and `FLUSHALL ASYNC` free large values on a
+  background thread, so other clients no longer wait for it. `DEL` and the
+  synchronous flush modes are unchanged.
+- `GEOHASH key` and `GEOPOS key` now return an empty array when no
+  members are supplied, while retaining wrong-type and missing-argument errors.
 - Blocked list and sorted-set commands serve eligible clients in per-key FIFO
   order. Blocking stream reads use the same ordering, with independent wait
   queues for each consumer group. `INFO clients` reports `blocked_clients`.
@@ -17,6 +24,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   changed keys. Primary and replica must both use the new `RERUREP2` format.
 - `SET` under `noeviction` checks growth before writing and avoids cloning the
   dataset. Overwrites that do not grow the dataset also skip the full estimate.
+- `XREAD`, `XREADGROUP`, `XTRIM`, `SCAN`, and `BITCOUNT` return the argument-count
+  error only when a call breaks the arity in `COMMAND INFO`. A valid count with
+  an invalid option now returns `ERR syntax error`, as Redis does.
 
 ### Added
 
@@ -24,6 +34,32 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   keyword arguments with comments and quoted values. Command-line flags
   override file settings; unknown keywords and invalid values report their
   configuration line without printing values.
+- Added `REPLICAOF NO ONE` and `REPLICAOF host port` to promote, demote and
+  retarget a running server. Demotion releases blocked writers with `READONLY`
+  and closes downstream replica links.
+- Added the `INFO server` section with the ReRu version, bound TCP port,
+  process and platform details, server mode, and monotonic uptime.
+- Added the runtime `timeout` setting to `CONFIG GET`/`CONFIG SET` (default
+  `0`, disabled), closing idle clients and freeing their client-limit slots.
+  Active commands, blocked clients, Pub/Sub subscribers, and replica links are
+  exempt, and runtime changes apply to existing connections.
+- Added nonblocking `LMOVEM` for atomic batch moves between lists, with
+  `COUNT`, `EXACTLY`, `OBO` and `BULK`. `BLMOVEM` is not implemented.
+- Added `SORT` and `SORT_RO` for lists, sets and sorted sets with `ASC`, `DESC`,
+  `ALPHA` and `LIMIT`, and `SORT ... STORE`. Other clients are served while a
+  large key is being sorted.
+- Added `BY` and `GET` patterns to `SORT` and `SORT_RO`, for strings and hash
+  fields. Other clients wait for the whole sort if the patterns read other keys
+  and the command has `STORE`, or `LIMIT` with such a `GET`.
+- Added `XGROUP HELP` and `XINFO HELP`, listing the stream syntax ReRu supports.
+- Added the `commandstats` section to `INFO`, with calls, execution time,
+  rejected calls and failed calls per command and subcommand. It is included in
+  `INFO all` and `INFO everything` but not in the default report, and
+  `CONFIG RESETSTAT` clears it.
+- Added `LATENCY HISTOGRAM [command ...]` and the `latencystats` section of
+  `INFO` with p50, p99 and p99.9 per command, using the buckets and bounds of
+  Redis 8.10.2. `CONFIG RESETSTAT` clears both. Outside `MULTI`, commands that
+  can block are left out, because ReRu does not measure their execution time.
 
 - Added a Criterion benchmark suite for seven core commands over RESP, with a
   CI smoke run and instructions for comparing branches.
@@ -59,6 +95,10 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 - Added `HGETDEL` and exact `SUNIONCARD` and `SDIFFCARD` with `LIMIT`.
 
+- Added hash field TTLs to Redis RDB files and `DUMP` payloads. ReRu reads both
+  Redis encodings (types 24 and 25) and writes type 24 with RDB version 12.
+  `SAVE`, `BGSAVE` and `DUMP` no longer refuse such hashes.
+
 - Added `MEMORY USAGE key [SAMPLES count]`, which reports ReRu's logical
   per-key estimate (key name, value and entry overhead) rather than allocator
   memory or process RSS. `SAMPLES` is validated and ignored.
@@ -74,8 +114,28 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
   `VREM`, and exact `VSIM ... TRUTH`, including key expiry, transactions,
   maxmemory rollback, ReRu snapshot/AOF persistence and replication.
 
+- Added `CONFIG GET` support for reporting the actual bound address (`bind`)
+  and port (`port`), including OS-assigned ephemeral ports.
+- Added `VSETATTR` and `VGETATTR` to store and read one attribute per vector-set
+  member. The text is kept as sent, without a JSON check, as in Redis. Attributes
+  are part of ReRu snapshots, AOF files, replication and Cluster migration.
+  Older builds cannot read a snapshot that contains one.
+
 ### Fixed
 
+- AOF replay now accepts rewritten commands that exceed the client byte
+  limit after `RENAME` or `COPY` gives a large item a longer key.
+- The Docker image builds again. It had failed since the benchmark suite was
+  added.
+- `COMMAND INFO` reports no key positions for `SLOWLOG` and its subcommands.
+- A client that sent more commands while blocked and then disconnected no
+  longer takes the next list item, sorted-set member or consumer-group entry.
+  Closing only the sending side also ends the connection without running the
+  commands sent before it, as in Redis.
+- Blocked clients no longer hold the dataset lock while their sockets are
+  checked, so many waiting clients slow other commands less.
+- `COMMAND INFO "slowlog|get"` reports arity `-2`, because the count is optional.
+- `ZRANK` and `ZREVRANK` accept `WITHSCORE` and return the rank and score in one reply.
 - Keyspace `SCAN` no longer sorts the whole keyspace per page or skips stable
   keys when another client deletes or inserts unrelated keys. Treat cursors as
   opaque and continue through empty pages until the response cursor is `0`.

@@ -35,7 +35,7 @@ from upstream documentation; the project does not translate Redis source.
    trimming/deletion, IDMP, negative acknowledgements and CLAIM reads. Add FIFO
    waiter ordering and disconnect cancellation for blocking commands.
 2. Expand sorted sets, bitmaps, and geospatial indexing; extend hashes and
-   sets with remaining command options and Redis RDB field-TTL support. Existing scans, random
+   sets with remaining command options. Existing scans, random
    access, moves and set algebra still need broader compatibility tests.
 3. Expand transaction compatibility testing, Pub/Sub coverage, scripting, and
    the remaining keyspace commands.
@@ -56,8 +56,9 @@ from upstream documentation; the project does not translate Redis source.
   Manual BGREWRITEAOF compacts the file, but cloning and final installation still
   block commands and need performance work.
 - Explicit `--dir`/`--dbfilename` enables Redis RDB startup loading and manual
-  SAVE/BGSAVE. The supported subset exchanges files with Redis 7.0.15;
-  stream/legacy/new specialized encodings and automatic saves remain pending.
+  SAVE/BGSAVE. The supported subset exchanges files with Redis 7.0.15, and hash
+  field TTLs with 7.4 or newer; stream/legacy/new specialized encodings and
+  automatic saves remain pending.
 - Replicas receive a full snapshot at connection time and changed-key batches
   after that. A disconnect requires a full resync. Redis PSYNC, offsets, and
   backlog recovery are pending. Changed-key batches invalidate affected watches;

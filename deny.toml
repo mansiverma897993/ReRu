@@ -1,0 +1,22 @@
+# Checked by the "Dependencies" job in CI. Run it locally with `cargo deny check`.
+
+[graph]
+# Development dependencies are not part of the server.
+exclude-dev = true
+
+[licenses]
+# ReRu is AGPL-3.0-only. These licences can be combined with it.
+allow = ["AGPL-3.0-only", "BSD-3-Clause"]
+
+[bans]
+# ReRu keeps its runtime dependencies to a minimum. Adding one needs an issue and
+# maintainer agreement (AGENTS.md, rule 2), then an entry here.
+allow = [{ crate = "reru" }, { crate = "subtle" }]
+wildcards = "deny"
+
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

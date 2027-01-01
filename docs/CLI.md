@@ -63,7 +63,8 @@ usage text above.
   write it with `SAVE` and `BGSAVE`. `--dbfilename` must be a bare file name.
 - `--replicaof HOST PORT` — read-only replica: authenticate with `--masterauth`
   when set, receive a snapshot plus update stream, reject writes with
-  `READONLY You can't write against a read only replica.`
+  `READONLY You can't write against a read only replica.` The role can be
+  changed at runtime with [`REPLICAOF`](COMPATIBILITY.md#runtime-role-changes-replicaof).
 - `--requirepass PASSWORD` — clients must `AUTH <password>` before other
   commands; an empty value disables the requirement.
 - `--requirepass-file FILE` — client password from a file (max 4096 bytes, one

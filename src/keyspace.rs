@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{
-    eviction, mark_modified, protocol, pubsub::glob_matches, remove_expired, Store, Value,
+    eviction, lazy_free::Detached, mark_modified, protocol, pubsub::glob_matches, remove_expired,
+    Store, Value,
 };
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
@@ -25,7 +26,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
         // queue_error and execute validate OBJECT and MEMORY subcommands in full.
         Some(true)
     } else if name.eq_ignore_ascii_case(b"SCAN") {
-        Some(command.len() >= 2 && command.len().is_multiple_of(2))
+        Some(command.len() >= 2)
     } else if name.eq_ignore_ascii_case(b"RENAME") || name.eq_ignore_ascii_case(b"RENAMENX") {
         Some(command.len() == 3)
     } else if name.eq_ignore_ascii_case(b"COPY") {
@@ -291,7 +292,8 @@ fn scan(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     let mut pattern = None;
     let mut count = 10usize;
     let mut value_type = None;
-    for pair in command[2..].as_chunks::<2>().0 {
+    let (pairs, leftover) = command[2..].as_chunks::<2>();
+    for pair in pairs {
         if pair[0].eq_ignore_ascii_case(b"MATCH") {
             pattern = Some(pair[1].as_slice());
         } else if pair[0].eq_ignore_ascii_case(b"COUNT") {
@@ -308,6 +310,10 @@ fn scan(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         } else {
             return protocol::error("syntax error");
         }
+    }
+    // An option name without its value, such as `SCAN 0 MATCH`.
+    if !leftover.is_empty() {
+        return protocol::error("syntax error");
     }
     let now = Instant::now();
     let entries = store.entries.lock().unwrap();
@@ -456,8 +462,24 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
             .map(|(key, _)| key);
         return Some(key.map_or_else(|| b"$-1\r\n".to_vec(), |key| protocol::bulk(key)));
     }
+    if name.eq_ignore_ascii_case(b"UNLINK") {
+        let now = Instant::now();
+        let mut entries = store.entries.lock().unwrap();
+        let mut count = 0;
+        for key in &command[1..] {
+            let Some(entry) = entries.remove(key) else {
+                continue;
+            };
+            // An expired key is removed without being counted, as in DEL.
+            if entry.is_live_at(now) {
+                mark_modified(store, key);
+                count += 1;
+            }
+            store.lazy_free.detach(Detached::Entry(entry));
+        }
+        return Some(format!(":{count}\r\n").into_bytes());
+    }
     if name.eq_ignore_ascii_case(b"DEL")
-        || name.eq_ignore_ascii_case(b"UNLINK")
         || name.eq_ignore_ascii_case(b"EXISTS")
         || name.eq_ignore_ascii_case(b"TOUCH")
     {
@@ -465,7 +487,7 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         let mut count = 0;
         for key in &command[1..] {
             remove_expired(&mut entries, key);
-            if name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK") {
+            if name.eq_ignore_ascii_case(b"DEL") {
                 if entries.remove(key).is_some() {
                     mark_modified(store, key);
                     count += 1;

@@ -73,7 +73,8 @@ is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Before you open a pull request
 
-Run all four checks locally. CI runs the same commands:
+Run all four checks locally. CI runs them too, along with the
+[other checks](docs/DEVELOPMENT.md#what-ci-checks):
 
 ```sh
 cargo fmt --all -- --check

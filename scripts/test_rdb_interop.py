@@ -84,6 +84,12 @@ def seed(client):
         ("SET", "compressed", b"abc" * 12000),
         ("RPUSH", "list", "127", "-4096", "8388607", b"\0"),
         ("HSET", "hash", "field", "value", "integer", "300"),
+        ("HSET", "fields", "first", "1", "later", "2", "none", "3"),
+        ("HPEXPIREAT", "fields", "4102444800000", "FIELDS", "1", "first"),
+        ("HPEXPIREAT", "fields", "4102444805000", "FIELDS", "1", "later"),
+        # Redis uses its second encoding for a hash with a value above 64 bytes.
+        ("HSET", "long-fields", "first", "x" * 100, "none", "3"),
+        ("HPEXPIREAT", "long-fields", "4102444800000", "FIELDS", "1", "first"),
         ("SADD", "set", "alpha", "beta"),
         ("SADD", "intset", "-32769", "42", "9223372036854775807"),
         ("ZADD", "sorted", "1.25", "a", "-inf", "b"),
@@ -99,6 +105,10 @@ def verify(left, right):
     for query in [
         ("GET", "binary"), ("GET", "integer"), ("GET", "compressed"),
         ("LRANGE", "list", "0", "-1"), ("HMGET", "hash", "field", "integer"),
+        ("HMGET", "fields", "first", "later", "none"),
+        ("HPEXPIRETIME", "fields", "FIELDS", "3", "first", "later", "none"),
+        ("HMGET", "long-fields", "first", "none"),
+        ("HPEXPIRETIME", "long-fields", "FIELDS", "2", "first", "none"),
         ("SMISMEMBER", "set", "alpha", "beta", "absent"),
         ("SMISMEMBER", "intset", "-32769", "42", "9223372036854775807"),
         ("ZRANGE", "sorted", "0", "-1", "WITHSCORES"),
@@ -149,7 +159,7 @@ def main():
                 restored = reference("reru.rdb")
                 verify(restored, rebuilt)
                 assert restored.call("GET", "written-by-reru") == b"yes"
-                print("PASS: Redis -> RDB -> ReRu -> RDB -> Redis; CRC, collections, geo, HyperLogLog, binary data, compression and TTL")
+                print("PASS: Redis -> RDB -> ReRu -> RDB -> Redis; CRC, collections, geo, HyperLogLog, binary data, compression, key and field TTL")
         finally:
             for process, client, redis in reversed(processes):
                 if redis and process.poll() is None:

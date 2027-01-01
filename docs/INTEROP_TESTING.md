@@ -5,10 +5,11 @@ ReRu is validated in four ways:
 1. **Unit and integration tests** that run without external services.
 2. **Differential tests** that compare ReRu against a live Redis server.
 3. **File interoperability checks** that exchange RDB and AOF files with Redis.
-4. **Fuzzing** of the RESP parser, run by hand on a nightly toolchain.
+4. **Fuzzing** of the RESP parser on a nightly toolchain.
 
-The first group is what CI runs. The others need extra tooling and are run by
-hand, or by a maintainer before a compatibility claim.
+CI runs all four on every pull request, against the pinned Redis 8.10.2. Fuzzing
+is limited to 60 seconds there, so run it for longer by hand after a parser
+change.
 
 ## Differential tests
 
@@ -36,6 +37,17 @@ Remove-Item Env:RERU_REDIS_REFERENCE_PORT
 ```
 
 Use a dedicated instance. The tests write keys and may flush databases.
+
+On Apple silicon, `array_numeric_*` and
+`representative_resp2_sequences_match_a_real_redis_server` fail. Redis computes
+those numbers with `long double`, which has less precision on that platform than
+on x86-64 Linux. CI compares on x86-64 Linux.
+
+`sort_matches_redis_8` fails against a Redis that runs on macOS or comes from the
+Alpine image. The test sorts list strings that are equal up to a zero byte. The
+default Redis image leaves those in list order, and the other two do not.
+`sort_by_and_get_match_redis_8` sorts list elements with equal `BY` strings, and
+fails against the Alpine image for the same reason.
 
 ## RDB interoperability
 
@@ -74,8 +86,8 @@ python -B scripts/test_aof_rewrite_interop.py --reru target/debug/reru
 
 `src/protocol.rs` reads the first bytes a client sends, so it gets a fuzz target
 of its own. The target lives in `fuzz/`, a separate Cargo workspace that the
-repository build does not include. **CI does not run fuzzing**; it needs a
-nightly toolchain and runs for however long an operator lets it.
+repository build does not include. CI fuzzes it for 60 seconds on each
+pull request.
 
 Fuzzing uses [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), which is
 not part of the repository:

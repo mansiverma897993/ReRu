@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -23,8 +23,19 @@ const READ_POLL: Option<Duration> = if cfg!(windows) {
     None
 };
 
+// Roughly the most input kept for a blocked client. A close behind more unread
+// data than this stays hidden until the wait ends.
+const MAX_PENDING_INPUT: usize = 1024 * 1024;
+
+// A client that keeps sending must not hold up its own wait, or the waiters
+// queued behind it. The next check continues where this one stopped.
+const MAX_DRAIN_TIME: Duration = Duration::from_millis(5);
+
 #[derive(Default)]
-pub struct Registry(Mutex<HashMap<u64, Arc<LiveClient>>>);
+pub struct Registry {
+    clients: Mutex<HashMap<u64, Arc<LiveClient>>>,
+    timeout: AtomicU64,
+}
 
 struct LiveClient {
     id: u64,
@@ -35,6 +46,8 @@ struct LiveClient {
     killed: AtomicBool,
     blocked: AtomicBool,
     unblock: AtomicU8,
+    // Input that arrived while the client was blocked, not yet parsed.
+    pending: Mutex<VecDeque<u8>>,
     activity: Mutex<Activity>,
 }
 
@@ -44,6 +57,14 @@ struct Activity {
     last_activity: Instant,
     queued: Option<usize>,
     replica: bool,
+    subscribed: bool,
+    command_active: bool,
+}
+
+impl LiveClient {
+    fn record_input(&self) {
+        self.activity.lock().unwrap().last_activity = Instant::now();
+    }
 }
 
 pub struct ClientSnapshot {
@@ -66,12 +87,44 @@ pub struct Registration<'a> {
 
 impl Registry {
     pub fn blocked_count(&self) -> usize {
-        self.0
+        self.clients
             .lock()
             .unwrap()
             .values()
             .filter(|client| client.blocked.load(Ordering::Acquire))
             .count()
+    }
+
+    pub fn timeout(&self) -> u64 {
+        self.timeout.load(Ordering::Relaxed)
+    }
+
+    pub fn set_timeout(&self, timeout: u64) {
+        self.timeout.store(timeout, Ordering::Relaxed);
+    }
+
+    pub fn close_idle(&self) {
+        let timeout = self.timeout();
+        if timeout == 0 {
+            return;
+        }
+        let timeout = Duration::from_secs(timeout);
+        let clients: Vec<_> = self.clients.lock().unwrap().values().cloned().collect();
+        let now = Instant::now();
+        for client in clients {
+            let activity = client.activity.lock().unwrap();
+            if activity.replica
+                || activity.subscribed
+                || activity.command_active
+                || client.blocked.load(Ordering::Acquire)
+                || now.saturating_duration_since(activity.last_activity) < timeout
+                || client.killed.swap(true, Ordering::Relaxed)
+            {
+                continue;
+            }
+            drop(activity);
+            let _ = client.socket.shutdown(Shutdown::Both);
+        }
     }
 
     pub fn register(
@@ -91,15 +144,18 @@ impl Registry {
             killed: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
             unblock: AtomicU8::new(0),
+            pending: Mutex::new(VecDeque::new()),
             activity: Mutex::new(Activity {
                 name: String::new(),
                 last_command: "NULL",
                 last_activity: now,
                 queued: None,
                 replica: false,
+                subscribed: false,
+                command_active: false,
             }),
         });
-        self.0.lock().unwrap().insert(id, Arc::clone(&client));
+        self.clients.lock().unwrap().insert(id, Arc::clone(&client));
         Ok(Registration {
             registry: self,
             id,
@@ -109,7 +165,7 @@ impl Registry {
 
     pub fn snapshots(&self, ids: Option<&[u64]>) -> Vec<ClientSnapshot> {
         let mut clients: Vec<_> = {
-            let clients = self.0.lock().unwrap();
+            let clients = self.clients.lock().unwrap();
             match ids {
                 Some(ids) => ids
                     .iter()
@@ -151,7 +207,7 @@ impl Registry {
         addr: Option<&[u8]>,
         skip_me: bool,
     ) -> Vec<u64> {
-        let clients = self.0.lock().unwrap();
+        let clients = self.clients.lock().unwrap();
         let mut killed = Vec::new();
         for (&target, client) in clients.iter() {
             if (skip_me && target == caller)
@@ -171,10 +227,20 @@ impl Registry {
         killed
     }
 
+    /// Closes every downstream replica link.
+    pub fn kill_replicas(&self) {
+        for client in self.clients.lock().unwrap().values() {
+            if client.activity.lock().unwrap().replica {
+                client.killed.store(true, Ordering::Relaxed);
+                let _ = client.socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
     /// Marks a waiting client for release. Returns false unless the client is
     /// currently blocked, so the caller can report an accurate count.
     pub fn unblock(&self, id: u64, mode: UnblockMode) -> bool {
-        let clients = self.0.lock().unwrap();
+        let clients = self.clients.lock().unwrap();
         let Some(client) = clients.get(&id) else {
             return false;
         };
@@ -191,10 +257,12 @@ impl Registration<'_> {
         self.client.killed.load(Ordering::Relaxed)
     }
 
-    pub fn record_command(&self, name: &'static str) {
+    pub fn record_command(&self, name: &'static str) -> CommandActivity<'_> {
         let mut activity = self.client.activity.lock().unwrap();
         activity.last_command = name;
         activity.last_activity = Instant::now();
+        activity.command_active = true;
+        CommandActivity(&self.client)
     }
 
     pub fn set_queued(&self, count: Option<usize>) {
@@ -203,6 +271,10 @@ impl Registration<'_> {
 
     pub fn mark_replica(&self) {
         self.client.activity.lock().unwrap().replica = true;
+    }
+
+    pub fn set_subscribed(&self, subscribed: bool) {
+        self.client.activity.lock().unwrap().subscribed = subscribed;
     }
 
     pub fn name(&self) -> String {
@@ -230,7 +302,17 @@ impl Registration<'_> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.registry.0.lock().unwrap().remove(&self.id);
+        self.registry.clients.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub struct CommandActivity<'a>(&'a LiveClient);
+
+impl Drop for CommandActivity<'_> {
+    fn drop(&mut self) {
+        let mut activity = self.0.activity.lock().unwrap();
+        activity.last_activity = Instant::now();
+        activity.command_active = false;
     }
 }
 
@@ -239,7 +321,24 @@ pub struct SocketReader<'a>(&'a LiveClient);
 impl Read for SocketReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while !self.0.killed.load(Ordering::Relaxed) {
+            {
+                let mut pending = self.0.pending.lock().unwrap();
+                if !pending.is_empty() {
+                    let count = pending.read(buf)?;
+                    if pending.is_empty() {
+                        *pending = VecDeque::new();
+                    }
+                    if count > 0 {
+                        self.0.record_input();
+                    }
+                    return Ok(count);
+                }
+            }
             match (&self.0.socket).read(buf) {
+                Ok(count) if count > 0 => {
+                    self.0.record_input();
+                    return Ok(count);
+                }
                 // Retry inside Read so a timeout in the middle of a RESP
                 // frame preserves parser progress and the bytes already read.
                 Err(error)
@@ -268,7 +367,7 @@ impl Drop for Blocking<'_> {
 }
 
 /// A short read timeout lets a blocked command observe FIN/RST without a
-/// second thread or consuming bytes from the client's command stream.
+/// second thread. Bytes read while looking for it are kept for `SocketReader`.
 pub struct DisconnectProbe<'a>(&'a LiveClient);
 
 impl<'a> DisconnectProbe<'a> {
@@ -294,21 +393,47 @@ impl<'a> DisconnectProbe<'a> {
         if self.killed() {
             return true;
         }
-        match self.0.socket.peek(&mut [0; 1]) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                false
-            }
-            Err(_) => true,
+        if self.0.blocked.load(Ordering::Relaxed) {
+            return self.closed_behind_input();
         }
+        is_closed(self.0.socket.peek(&mut [0; 1]))
+    }
+
+    /// Unread commands hide a close from `peek`, so move them out of the way.
+    /// This can wait for the socket: call it without the gate or dataset lock.
+    fn closed_behind_input(&self) -> bool {
+        let mut pending = self.0.pending.lock().unwrap();
+        let mut chunk = [0; 4096];
+        let started = Instant::now();
+        let closed = loop {
+            if pending.len() >= MAX_PENDING_INPUT {
+                break is_closed(self.0.socket.peek(&mut chunk[..1]));
+            }
+            match (&self.0.socket).read(&mut chunk) {
+                Ok(count) if count > 0 => {
+                    pending.extend(&chunk[..count]);
+                    if started.elapsed() >= MAX_DRAIN_TIME {
+                        break false;
+                    }
+                }
+                result => break is_closed(result),
+            }
+        };
+        if closed {
+            // End the connection without running the commands it left behind.
+            self.0.killed.store(true, Ordering::Relaxed);
+        }
+        closed
+    }
+}
+
+fn is_closed(read: io::Result<usize>) -> bool {
+    match read {
+        Ok(count) => count == 0,
+        Err(error) => !matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        ),
     }
 }
 

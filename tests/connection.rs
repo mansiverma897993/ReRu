@@ -584,9 +584,11 @@ fn common_connection_sequences_match_redis_reference() {
     }
     let ours_hello = ours.call(&[b"HELLO", b"2", b"SETNAME", b"hello"]);
     let redis_hello = redis.call(&[b"HELLO", b"2", b"SETNAME", b"hello"]);
-    for key in [b"proto".as_slice(), b"mode", b"role", b"modules"] {
+    for key in [b"proto".as_slice(), b"mode", b"role"] {
         assert_eq!(field(&ours_hello, key), field(&redis_hello, key));
     }
+    // Redis lists the modules it was built with. ReRu has none.
+    assert_eq!(field(&ours_hello, b"modules"), &array(vec![]));
     assert_eq!(field(&ours_hello, b"id"), &ours.call(&[b"CLIENT", b"ID"]));
     assert_eq!(field(&redis_hello, b"id"), &redis.call(&[b"CLIENT", b"ID"]));
 }

@@ -325,6 +325,63 @@ fn bulk(value: &[u8]) -> Reply {
 }
 
 #[test]
+fn geo_hash_and_position_accept_a_key_without_members() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(
+        c.call(&[b"GEOADD", b"cities", b"13", b"38", b"Palermo"]),
+        integer(1)
+    );
+    assert_eq!(c.call(&[b"SET", b"wrong", b"value"]), ok());
+
+    for (name, arity_error) in [
+        (
+            b"GEOHASH".as_slice(),
+            b"ERR wrong number of arguments for 'geohash' command".as_slice(),
+        ),
+        (
+            b"GEOPOS".as_slice(),
+            b"ERR wrong number of arguments for 'geopos' command".as_slice(),
+        ),
+    ] {
+        assert_eq!(c.call(&[name, b"missing"]), array(vec![]));
+        assert_eq!(c.call(&[name, b"cities"]), array(vec![]));
+        assert_eq!(
+            c.call(&[name, b"wrong"]),
+            Reply::Error(
+                b"WRONGTYPE Operation against a key holding the wrong kind of value".to_vec()
+            )
+        );
+        assert_eq!(c.call(&[name]), Reply::Error(arity_error.to_vec()));
+    }
+}
+
+#[test]
+fn geo_empty_members_match_redis_reference() {
+    let Ok(port) = std::env::var("RERU_REDIS_REFERENCE_PORT") else {
+        return;
+    };
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    let mut reference = Client::on_port(port.parse().unwrap());
+    let prefix = format!("reru-geo-empty-{}", std::process::id());
+    let cities = format!("{prefix}-cities");
+    let wrong = format!("{prefix}-wrong");
+    let missing = format!("{prefix}-missing");
+    let setup: &[&[u8]] = &[b"GEOADD", cities.as_bytes(), b"13", b"38", b"Palermo"];
+    assert_eq!(c.call(setup), reference.call(setup));
+    let set: &[&[u8]] = &[b"SET", wrong.as_bytes(), b"value"];
+    assert_eq!(c.call(set), reference.call(set));
+    for name in [b"GEOHASH".as_slice(), b"GEOPOS".as_slice()] {
+        assert_eq!(c.call(&[name]), reference.call(&[name]));
+        for key in [missing.as_bytes(), cities.as_bytes(), wrong.as_bytes()] {
+            assert_eq!(c.call(&[name, key]), reference.call(&[name, key]));
+        }
+    }
+    reference.call(&[b"DEL", cities.as_bytes(), wrong.as_bytes()]);
+}
+
+#[test]
 fn geo_scores_positions_hashes_and_distances_match_redis_examples() {
     let server = Server::start();
     let mut c = Client::new(&server);

@@ -91,6 +91,133 @@ fn unlink_touch_and_dbsize_work_across_data_types() {
 }
 
 #[test]
+fn unlink_counts_removed_keys_and_hides_them_at_once() {
+    let server = common::Server::start();
+    let mut client = Client::new(&server);
+    let binary = b"\0\xff\r\n key".as_slice();
+    assert_eq!(client.call(&[b"SET", binary, b"v"]), ok());
+    assert_eq!(client.call(&[b"SET", b"twice", b"v"]), ok());
+    assert_eq!(
+        client.call(&[b"UNLINK", b"twice", b"absent", b"twice", binary]),
+        integer(2)
+    );
+    assert_eq!(client.call(&[b"UNLINK", b"twice", binary]), integer(0));
+    assert_eq!(
+        client.call(&[b"UNLINK"]),
+        Reply::Error(b"ERR wrong number of arguments for 'unlink' command".to_vec())
+    );
+
+    assert_eq!(
+        set_fields(&mut client, b"large", 0, 50_000, b"value"),
+        50_000
+    );
+    // Pipelined, so the later commands run right behind the removal.
+    client.send_pipeline(&[
+        &[b"UNLINK", b"large"],
+        &[b"EXISTS", b"large"],
+        &[b"HLEN", b"large"],
+        &[b"TYPE", b"large"],
+        &[b"HSET", b"large", b"field", b"new"],
+        &[b"HGETALL", b"large"],
+    ]);
+    assert_eq!(client.read(), integer(1));
+    assert_eq!(client.read(), integer(0));
+    assert_eq!(client.read(), integer(0));
+    assert_eq!(client.read(), Reply::Simple(b"none".to_vec()));
+    assert_eq!(client.read(), integer(1));
+    assert_eq!(
+        client.read(),
+        client::array(vec![bulk(b"field"), bulk(b"new")])
+    );
+}
+
+#[test]
+fn unlink_is_logged_replicated_and_seen_by_watch() {
+    for mode in ["--appendonly", "--snapshot"] {
+        let path = common::temp_path("reru-unlink", ".data");
+        let filename = path.to_str().unwrap();
+        {
+            let server = common::Server::start_with(&[mode, filename]);
+            let mut client = Client::new(&server);
+            let mut watcher = Client::new(&server);
+            assert_eq!(
+                client.call(&[b"SADD", b"gone", b"a", b"b", b"c"]),
+                integer(3)
+            );
+            assert_eq!(client.call(&[b"PEXPIRE", b"gone", b"600000"]), integer(1));
+            assert_eq!(client.call(&[b"SADD", b"kept", b"a"]), integer(1));
+
+            let port = server.port.to_string();
+            let replica = common::Server::start_with(&["--replicaof", "127.0.0.1", &port]);
+            let mut reader = Client::new(&replica);
+            wait_for_reply(&mut reader, &[b"DBSIZE"], &integer(2));
+
+            assert_eq!(watcher.call(&[b"WATCH", b"gone"]), ok());
+            assert_eq!(client.call(&[b"UNLINK", b"gone"]), integer(1));
+            assert_eq!(watcher.call(&[b"MULTI"]), ok());
+            assert_eq!(watcher.call(&[b"PING"]), client::queued());
+            assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+
+            let Reply::Bulk(Some(info)) = client.call(&[b"INFO", b"memory"]) else {
+                panic!("INFO did not return text");
+            };
+            let info = String::from_utf8(info).unwrap();
+            assert!(info.contains("reru_expiry_index_keys:0\r\n"), "{info}");
+            wait_for_reply(&mut reader, &[b"DBSIZE"], &integer(1));
+            assert_eq!(reader.call(&[b"EXISTS", b"gone"]), integer(0));
+        }
+        {
+            let server = common::Server::start_with(&[mode, filename]);
+            let mut client = Client::new(&server);
+            assert_eq!(client.call(&[b"EXISTS", b"gone"]), integer(0), "{mode}");
+            assert_eq!(client.call(&[b"SCARD", b"kept"]), integer(1), "{mode}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+fn wait_for_reply(client: &mut Client, command: &[&[u8]], expected: &Reply) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let reply = client.call(command);
+        if reply == *expected {
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "last reply: {reply:?}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+// A limited dataset is normally copied before a write, to undo it on OOM.
+#[test]
+fn unlink_and_async_flush_lower_memory_under_every_policy() {
+    for policy in ["noeviction", "volatile-lru", "allkeys-lru"] {
+        for (remove, reply) in [
+            ([b"UNLINK".as_slice(), b"set"], integer(1)),
+            ([b"FLUSHDB", b"ASYNC"], ok()),
+        ] {
+            let server = common::Server::start_with(&[
+                "--maxmemory",
+                "100000",
+                "--maxmemory-policy",
+                policy,
+            ]);
+            let mut client = Client::new(&server);
+            let mut watcher = Client::new(&server);
+            let empty = used_memory(&mut client);
+            assert_eq!(client.call(&[b"SADD", b"set", b"a", b"b"]), integer(2));
+            assert!(used_memory(&mut client) > empty);
+            assert_eq!(watcher.call(&[b"WATCH", b"set"]), ok());
+            assert_eq!(client.call(&remove), reply);
+            assert_eq!(used_memory(&mut client), empty, "{policy} {remove:?}");
+            assert_eq!(watcher.call(&[b"MULTI"]), ok());
+            assert_eq!(watcher.call(&[b"PING"]), client::queued());
+            assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+        }
+    }
+}
+
+#[test]
 fn copy_oom_rolls_back_and_preserves_watch() {
     let server = common::Server::start_with(&["--maxmemory", "220"]);
     let mut client = Client::new(&server);

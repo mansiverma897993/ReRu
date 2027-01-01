@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::io::{self, BufRead, Read};
 
-/// Largest bulk string and total argument bytes the parser accepts in one
+/// Largest bulk string and total argument bytes accepted in one client
 /// command. This is below Redis's 512 MiB `proto-max-bulk-len` so a single
 /// command always fits ReRu's 512 MiB snapshot, RDB, and replication frames.
 pub const MAX_BULK: usize = 256 * 1024 * 1024;
@@ -61,13 +61,14 @@ fn number(bytes: &[u8]) -> io::Result<usize> {
 }
 
 pub fn read_command<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<Vec<u8>>>> {
-    read_command_with_limits(reader, MAX_ARGS, MAX_BULK)
+    read_command_with_limits(reader, MAX_ARGS, MAX_BULK, MAX_BULK)
 }
 
-fn read_command_with_limits<R: BufRead>(
+pub(crate) fn read_command_with_limits<R: BufRead>(
     reader: &mut R,
     max_args: usize,
     max_bulk: usize,
+    max_total: usize,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
     let first = reader.fill_buf()?;
     if first.is_empty() {
@@ -110,7 +111,7 @@ fn read_command_with_limits<R: BufRead>(
         total_bytes = total_bytes
             .checked_add(len)
             .ok_or_else(|| invalid("invalid bulk length"))?;
-        if len > max_bulk || total_bytes > max_bulk {
+        if len > max_bulk || total_bytes > max_total {
             return Err(invalid("invalid bulk length"));
         }
         let mut value = vec![0; len];
@@ -227,15 +228,28 @@ mod tests {
     }
 
     #[test]
+    fn replay_budget_relaxes_only_the_combined_length() {
+        let frame = b"*2\r\n$4\r\nabcd\r\n$4\r\nefgh\r\n";
+        assert!(read_command_with_limits(&mut &frame[..], 2, 4, 4).is_err());
+        let args = read_command_with_limits(&mut &frame[..], 2, 4, 8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(args, [b"abcd", b"efgh"]);
+        assert!(read_command_with_limits(&mut &frame[..], 2, 4, 7).is_err());
+        let oversized = b"*1\r\n$5\r\nabcde\r\n";
+        assert!(read_command_with_limits(&mut &oversized[..], 2, 4, 8).is_err());
+    }
+
+    #[test]
     fn rejects_counts_and_bulk_lengths_against_the_configured_limits() {
         let input = b"*3\r\n".to_vec();
         let mut reader = Cursor::new(input);
-        let error = read_command_with_limits(&mut reader, 2, 100).unwrap_err();
+        let error = read_command_with_limits(&mut reader, 2, 100, 100).unwrap_err();
         assert_eq!(error.to_string(), "invalid multibulk length");
 
         let input = b"*1\r\n$101\r\n".to_vec();
         let mut reader = Cursor::new(input);
-        let error = read_command_with_limits(&mut reader, 16, 100).unwrap_err();
+        let error = read_command_with_limits(&mut reader, 16, 100, 100).unwrap_err();
         assert_eq!(error.to_string(), "invalid bulk length");
 
         // Each argument fits, but the sum exceeds the configured total.
@@ -244,7 +258,7 @@ mod tests {
         payload.extend(std::iter::repeat_n(b'x', 60));
         payload.extend_from_slice(b"\r\n$60\r\n");
         let mut reader = Cursor::new(payload);
-        let error = read_command_with_limits(&mut reader, 16, 100).unwrap_err();
+        let error = read_command_with_limits(&mut reader, 16, 100, 100).unwrap_err();
         assert_eq!(error.to_string(), "invalid bulk length");
     }
 

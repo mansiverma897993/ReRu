@@ -106,6 +106,31 @@ make redis-stop
 See [`docs/INTEROP_TESTING.md`](INTEROP_TESTING.md) for the RDB and AOF file
 exchange scripts.
 
+## What CI checks
+
+Every pull request runs these jobs from `.github/workflows/ci.yml`:
+
+| Job | What it checks |
+| --- | --- |
+| Test | Build and tests on Linux, macOS and Windows |
+| Format and lint | `rustfmt` and Clippy with warnings denied |
+| Minimum supported Rust | Type check on Rust 1.88 |
+| Rustdoc | Documentation builds without warnings |
+| Benchmark smoke | The benchmarks still run |
+| Compare with Redis | Exact replies, and RDB and AOF exchange, against Redis 8.10.2 |
+| Dependencies | Allowed runtime crates, their licences and security advisories (`deny.toml`). A weekly audit also covers development crates |
+| Workflows and scripts | Workflow lint and security, and Python type checks |
+| Fuzz the RESP parser | Saved inputs, then 60 seconds of fuzzing |
+| Docker image | The image builds and answers `PING` |
+
+`CI passed` succeeds only when all of them do. It is the one check that branch
+protection requires.
+
+The rules for merging into `main` are in `.github/rulesets/main.json`. GitHub
+does not read that file by itself. A repository administrator imports it under
+**Settings > Rules > Rulesets > New ruleset > Import a ruleset**, and imports it
+again after a change.
+
 ## Core command benchmarks
 
 Run the benchmarks from the repository root with a stable Rust toolchain.
