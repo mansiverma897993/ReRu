@@ -151,6 +151,12 @@ impl Dataset {
         for key in self.edited.drain() {
             self.memory.add(&key, &self.entries[&key]);
         }
+        // Reuse small allocations, but don't let an earlier large batch make
+        // later memory queries scan a large table of empty buckets.
+        const MAX_RETAINED_EDIT_CAPACITY: usize = 1024;
+        if self.edited.capacity() > MAX_RETAINED_EDIT_CAPACITY {
+            self.edited = HashSet::new();
+        }
         self.memory.live_bytes(now)
     }
 
@@ -238,7 +244,7 @@ impl Dataset {
     }
 
     pub fn clear(&mut self) {
-        self.edited.clear();
+        self.edited = HashSet::new();
         self.memory = LogicalMemory::default();
         self.entries.clear();
         self.expired_keys.clear();
@@ -263,6 +269,7 @@ impl Dataset {
     pub fn replace(&mut self, entries: HashMap<Vec<u8>, Entry>) {
         // Preserve cursors for keys shared by the old and new replica state.
         self.expired_keys.clear();
+        self.edited = HashSet::new();
         let scan = Arc::make_mut(&mut self.scan);
         scan.tokens.retain(|key, token| {
             if entries.contains_key(key.as_ref()) {
@@ -272,7 +279,6 @@ impl Dataset {
                 false
             }
         });
-        self.edited.clear();
         self.memory = LogicalMemory::default();
         for (key, entry) in &entries {
             scan.sync(key, true);
@@ -358,6 +364,79 @@ mod tests {
             dataset.logical_bytes_at(now),
             dataset_bytes_at(dataset, now)
         );
+    }
+
+    #[test]
+    fn reconciliation_does_not_retain_large_dirty_key_history() {
+        let now = Instant::now();
+        let mut small_batch_capacities = Vec::new();
+        for history in [100_u32, 250_000] {
+            let mut dataset = Dataset::default();
+            for index in 0..history {
+                dataset.get_or_insert_with(index.to_le_bytes().to_vec(), || string(b"old", None));
+            }
+            assert_eq!(dataset.edited.len(), history as usize);
+            let original_capacity = dataset.edited.capacity();
+            check(&mut dataset, now);
+            assert!(dataset.edited.is_empty());
+            if history == 100 {
+                assert_eq!(dataset.edited.capacity(), original_capacity);
+            } else {
+                assert_eq!(dataset.edited.capacity(), 0);
+            }
+
+            for index in 0_u32..100 {
+                dataset.get_mut(&index.to_le_bytes()).unwrap().value =
+                    Value::String(b"a longer value".to_vec());
+            }
+            small_batch_capacities.push(dataset.edited.capacity());
+            check(&mut dataset, now);
+        }
+        assert_eq!(small_batch_capacities[0], small_batch_capacities[1]);
+    }
+
+    #[test]
+    fn reconciliation_discards_large_empty_dirty_set_after_removal() {
+        let mut dataset = Dataset::default();
+        dataset.get_or_insert_with(b"old".to_vec(), || string(b"dirty", None));
+        dataset.edited.reserve(250_000);
+        dataset.remove(b"old");
+        assert!(dataset.edited.is_empty());
+        assert!(dataset.edited.capacity() >= 250_000);
+
+        check(&mut dataset, Instant::now());
+        assert_eq!(dataset.edited.capacity(), 0);
+    }
+
+    #[test]
+    fn clear_and_replace_discard_large_dirty_key_capacity() {
+        let now = Instant::now();
+        for replace in [false, true] {
+            for remove_dirty in [false, true] {
+                let mut dataset = Dataset::default();
+                dataset.get_or_insert_with(b"old".to_vec(), || string(b"dirty", None));
+                dataset.edited.reserve(250_000);
+                assert!(dataset.edited.capacity() >= 250_000);
+                if remove_dirty {
+                    dataset.remove(b"old");
+                    assert!(dataset.edited.is_empty());
+                }
+
+                if replace {
+                    dataset.replace(HashMap::from([(
+                        b"new".to_vec(),
+                        string(b"replacement", None),
+                    )]));
+                } else {
+                    dataset.clear();
+                    dataset.insert(b"new".to_vec(), string(b"replacement", None));
+                }
+                assert!(dataset.edited.is_empty());
+                assert_eq!(dataset.edited.capacity(), 0);
+                dataset.get_mut(b"new").unwrap().value = Value::String(b"edited".to_vec());
+                check(&mut dataset, now);
+            }
+        }
     }
 
     #[test]

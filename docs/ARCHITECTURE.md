@@ -203,9 +203,11 @@ error instead of deleting keys. Under `noeviction`, `SET` checks its projected
 growth before mutation. `Dataset` charges inserted and replaced values using the
 same per-entry estimate as `MEMORY USAGE`. Edits through mutable references
 are grouped by key until the next memory query, which charges their final
-values. Enabling a limit settles prior edits. A deadline-ordered index of
-byte totals excludes expired keys even before physical deletion. Snapshot loading
-rebuilds these totals, and replica deltas update them after persistence succeeds.
+values. Small dirty-key allocations are reused, while large ones are released
+after reconciliation or dataset replacement. Enabling a limit settles prior
+edits. A deadline-ordered index of byte totals excludes expired keys before
+physical deletion. Snapshot loading rebuilds these totals, and replica deltas
+update them after persistence succeeds.
 The existing snapshot rollback still copies the dataset for staged writes.
 
 Run `cargo bench --bench core -- bounded_set_growth` to compare the same growing
