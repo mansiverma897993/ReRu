@@ -10,6 +10,7 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `CLIENT NO-TOUCH ON|OFF` for per-connection LRU/LFU access tracking control, cleared on `RESET` and disconnect (#210).
 - Added native JSON documents with root-level JSON.SET, JSON.GET and JSON.DEL.
   Documents preserve key expiry and survive ReRu snapshots, AOF rewrite/replay
   and replication. Redis RDB and DUMP/RESTORE exclude JSON documents (#240).

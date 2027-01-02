@@ -50,6 +50,7 @@ const COMMANDS: &[&str] = &[
     "client|info",
     "client|kill",
     "client|list",
+    "client|no-touch",
     "client|reply",
     "client|setinfo",
     "client|setname",
@@ -330,10 +331,10 @@ fn metadata(name: &str) -> Metadata {
         "vemb" => -3,
         "vadd" => -5,
         "vsim" => -4,
-        "client|reply" | "client|setname" | "append" | "setnx" | "getset" | "decrby" | "incrby"
-        | "incrbyfloat" | "latency|history" | "hget" | "hstrlen" | "sismember" | "zscore"
-        | "rpoplpush" | "rename" | "renamenx" | "lindex" | "hexists" | "object|encoding"
-        | "object|refcount" => 3,
+        "client|no-touch" | "client|reply" | "client|setname" | "append" | "setnx" | "getset"
+        | "decrby" | "incrby" | "incrbyfloat" | "latency|history" | "hget" | "hstrlen"
+        | "sismember" | "zscore" | "rpoplpush" | "rename" | "renamenx" | "lindex" | "hexists"
+        | "object|encoding" | "object|refcount" => 3,
         "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hgetex" | "hgetdel" => -5,
         "config|help" | "pubsub|help" | "slowlog|help" | "latency|help" | "config|resetstat" => 2,
         "client|setinfo" | "hincrby" | "hincrbyfloat" | "hsetnx" | "smove" | "lset" | "lrem"
@@ -409,18 +410,18 @@ fn metadata(name: &str) -> Metadata {
         | "cluster|info" | "cluster|nodes" | "cluster|setslot" | "cluster" | "cluster|keyslot"
         | "cluster|shards" | "cluster|slots" | "bgrewriteaof" | "bgsave" | "client"
         | "client|help" | "client|getname" | "client|id" | "client|info" | "client|kill"
-        | "client|list" | "client|reply" | "client|setinfo" | "client|setname"
-        | "client|unblock" | "config" | "config|get" | "config|resetstat" | "config|set"
-        | "discard" | "dbsize" | "echo" | "exec" | "flushall" | "flushdb" | "hello" | "info"
-        | "keys" | "lastsave" | "multi" | "object" | "ping" | "pubsub" | "punsubscribe"
-        | "psubscribe" | "publish" | "quit" | "randomkey" | "replicaof" | "reset" | "save"
-        | "scan" | "select" | "subscribe" | "time" | "unwatch" | "unsubscribe" | "xread"
-        | "xreadgroup" | "latency" | "latency|history" | "latency|latest" | "latency|reset"
-        | "slowlog" | "slowlog|get" | "slowlog|len" | "slowlog|reset" | "xgroup" | "xinfo"
-        | "lmpop" | "blmpop" | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard"
-        | "zintercard" | "zdiff" | "zinter" | "zunion" | "memory" | "config|help"
-        | "pubsub|help" | "xgroup|help" | "xinfo|help" | "slowlog|help" | "latency|help"
-        | "latency|histogram" => (0, 0, 0),
+        | "client|list" | "client|no-touch" | "client|reply" | "client|setinfo"
+        | "client|setname" | "client|unblock" | "config" | "config|get" | "config|resetstat"
+        | "config|set" | "discard" | "dbsize" | "echo" | "exec" | "flushall" | "flushdb"
+        | "hello" | "info" | "keys" | "lastsave" | "multi" | "object" | "ping" | "pubsub"
+        | "punsubscribe" | "psubscribe" | "publish" | "quit" | "randomkey" | "replicaof"
+        | "reset" | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch"
+        | "unsubscribe" | "xread" | "xreadgroup" | "latency" | "latency|history"
+        | "latency|latest" | "latency|reset" | "slowlog" | "slowlog|get" | "slowlog|len"
+        | "slowlog|reset" | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop" | "bzmpop"
+        | "sintercard" | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff" | "zinter"
+        | "zunion" | "memory" | "config|help" | "pubsub|help" | "xgroup|help" | "xinfo|help"
+        | "slowlog|help" | "latency|help" | "latency|histogram" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "lmovem" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),

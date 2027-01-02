@@ -2046,6 +2046,7 @@ fn validate_queued(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
 
 fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
     let mut session = connection::Session::new(&stream)?;
+    eviction::set_client_no_touch(false);
     let client = session.register(&store, &stream)?;
     let mut reader = BufReader::new(client.reader()?);
     stream.set_write_timeout(Some(Duration::from_millis(20)))?;

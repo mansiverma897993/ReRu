@@ -258,6 +258,7 @@ fn command_introspection_reports_dispatch_metadata_and_unknown_names_in_place() 
                 command_entry(b"client|info", 2, (0, 0, 0), vec![]),
                 command_entry(b"client|kill", -3, (0, 0, 0), vec![]),
                 command_entry(b"client|list", -2, (0, 0, 0), vec![]),
+                command_entry(b"client|no-touch", 3, (0, 0, 0), vec![]),
                 command_entry(b"client|reply", 3, (0, 0, 0), vec![]),
                 command_entry(b"client|setinfo", 4, (0, 0, 0), vec![]),
                 command_entry(b"client|setname", 3, (0, 0, 0), vec![]),
@@ -654,6 +655,7 @@ fn client_help_returns_supported_subcommands_and_checks_arity() {
             bulk(b"CLIENT INFO"),
             bulk(b"CLIENT KILL <ip:port> | ID <id> | ADDR <ip:port> | SKIPME YES|NO (filters may be combined)"),
 bulk(b"CLIENT LIST [ID <id> [<id> ...] | TYPE NORMAL|MASTER|REPLICA|SLAVE|PUBSUB]"),
+            bulk(b"CLIENT NO-TOUCH ON|OFF"),
             bulk(b"CLIENT REPLY ON|OFF|SKIP"),
             bulk(b"CLIENT SETINFO LIB-NAME|LIB-VER <value>"),
             bulk(b"CLIENT SETNAME <name>"),
@@ -676,7 +678,7 @@ fn client_help_requires_authentication() {
     assert_eq!(c.call(&[b"AUTH", b"secret"]), ok());
     assert!(matches!(
         c.call(&[b"CLIENT", b"HELP"]),
-        Reply::Array(Some(entries)) if entries.len() == 10
+        Reply::Array(Some(entries)) if entries.len() == 11
     ));
 }
 
@@ -695,6 +697,6 @@ fn client_help_queues_and_executes_in_transaction() {
     assert_eq!(results.len(), 1);
     assert!(matches!(
         &results[0],
-        Reply::Array(Some(entries)) if entries.len() == 10
+        Reply::Array(Some(entries)) if entries.len() == 11
     ));
 }

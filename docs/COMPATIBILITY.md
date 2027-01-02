@@ -8,7 +8,7 @@ tests; it does not certify complete compatibility with Redis.
 | Area | Commands | Current scope |
 | --- | --- | --- |
 | Sparse arrays | `ARSET`, `ARMSET`, `ARGET`, `ARMGET`, `ARDEL`, `ARDELRANGE`, `ARLEN`, `ARCOUNT`, `ARNEXT`, `ARSEEK`, `ARINSERT`, `ARRING`, `ARGETRANGE`, `ARSCAN`, `ARLASTITEMS`, `AROP`, `ARGREP`, `ARINFO` | Binary-safe sparse positions, independent insertion cursor, ring resizing, ranges, scanning, numeric/bitwise aggregates and text predicates |
-| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT HELP`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT KILL`, `CLIENT LIST`, `CLIENT REPLY`, `CLIENT UNBLOCK` | RESP2 handshake, optional inline authentication/name, database 0 selection, live connection listing, targeted disconnects, release of blocked clients by ID with the timeout or error reason, reply suppression and context reset |
+| Connection | `PING`, `ECHO`, `HELLO`, `SELECT`, `RESET`, `CLIENT HELP`, `CLIENT ID`, `CLIENT SETNAME`, `CLIENT GETNAME`, `CLIENT SETINFO`, `CLIENT INFO`, `CLIENT KILL`, `CLIENT LIST`, `CLIENT NO-TOUCH`, `CLIENT REPLY`, `CLIENT UNBLOCK` | RESP2 handshake, optional inline authentication/name, database 0 selection, live connection listing, targeted disconnects, release of blocked clients by ID with the timeout or error reason, per-connection no-touch access control, reply suppression and context reset |
 | Strings/cache | `SET`, `GET`, `INCR`, `GETEX`, `GETDEL`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`, `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS` | Binary values; SET NX/XX/GET/EX/PX/EXAT/PXAT/KEEPTTL; GETEX expiry/PERSIST; multi-key access, numeric arithmetic and byte ranges; longest common subsequence with LEN/IDX/MINMATCHLEN/WITHMATCHLEN |
 | JSON documents | `JSON.SET`, `JSON.GET`, `JSON.DEL` | Native root documents, NX/XX writes, key TTLs, ReRu snapshots, single-file AOF and replication |
 | Lists | `RPUSH`, `LPUSH`, `LPUSHX`, `RPUSHX`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LINSERT`, `LTRIM`, `LREM`, `LPOS`, `LPOP`, `RPOP`, `RPOPLPUSH`, `LMOVE`, `LMOVEM`, `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `LMPOP`, `BLMPOP` | Multiple elements, negative indexes, edits, moves, position search, single/multi-key blocking pops and moves with timeout |
@@ -973,9 +973,18 @@ errors, subscription cleanup and replicas. Common connection sequences pass
 against Redis 7.0.15. SETINFO is a newer command tested locally against the
 specified behavior; its reference-server comparison remains pending.
 
+`CLIENT NO-TOUCH ON|OFF` prevents commands on that connection from updating LRU
+or LFU access metadata, while leaving writes, TTLs, `WATCH`, and returned
+values unchanged. `RESET` and disconnect restore normal touching, and nested
+`MULTI`/`EXEC` sequences honor `NO-TOUCH` changes queued before or within the
+transaction. Unlike Redis's 24-bit probabilistic LRU/LFU fields, ReRu tracks
+exact per-key access timestamps and counters under `SharedStore::eviction`, and
+neither Redis nor ReRu exposes a no-touch flag in `CLIENT LIST`/`CLIENT INFO`.
+
 References: [HELLO](https://redis.io/docs/latest/commands/hello/),
 [RESET](https://redis.io/docs/latest/commands/reset/),
 [CLIENT SETINFO](https://redis.io/docs/latest/commands/client-setinfo/),
+[CLIENT NO-TOUCH](https://redis.io/docs/latest/commands/client-no-touch/),
 [CLIENT REPLY](https://redis.io/docs/latest/commands/client-reply/).
 
 ## Authentication
