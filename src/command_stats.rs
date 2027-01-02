@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Per-command call counters and latency histograms for `INFO commandstats`,
-//! `INFO latencystats` and `LATENCY HISTOGRAM`.
+//! `INFO latencystats` and `LATENCY HISTOGRAM`, and the error reply counts of
+//! `INFO errorstats`.
 use crate::command_table;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+/// Distinct error prefixes kept before Redis stops counting them.
+const MAX_ERROR_PREFIXES: usize = 128;
+/// The only row left after that, until `CONFIG RESETSTAT`.
+const ERRORS_DISABLED: &str = "ERRORSTATS_DISABLED";
 
 /// Histogram buckets per power of two, the precision Redis shows.
 const STEPS: usize = 128;
@@ -56,9 +62,11 @@ impl Histogram {
 }
 
 /// One fixed row per known command. Recording only touches atomics, so it
-/// needs no lock, and client input cannot add rows.
+/// needs no lock, and client input cannot add rows. Only error replies take the
+/// lock on their prefix counts.
 pub struct CommandStats {
     rows: BTreeMap<&'static str, Counters>,
+    errors: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Default for CommandStats {
@@ -67,6 +75,7 @@ impl Default for CommandStats {
             rows: command_table::stats_names()
                 .map(|name| (name, Counters::default()))
                 .collect(),
+            errors: Mutex::default(),
         }
     }
 }
@@ -75,6 +84,7 @@ impl CommandStats {
     /// Count a finished command, using its reply to tell a refusal from a failure.
     /// Without a measured time the call counts, but stays out of the histogram.
     pub fn record(&self, command: &[Vec<u8>], response: &[u8], elapsed: Option<Duration>) {
+        self.count_error(response);
         let Some(row) = self.row(command) else {
             return;
         };
@@ -100,7 +110,37 @@ impl CommandStats {
         }
     }
 
+    /// Count a reply under its first word if it is an error.
+    pub fn count_error(&self, reply: &[u8]) {
+        let Some(error) = reply.strip_prefix(b"-") else {
+            return;
+        };
+        let prefix = error.split(|byte| b" \r".contains(byte)).next();
+        let prefix = String::from_utf8_lossy(prefix.unwrap_or_default());
+        let mut errors = self.errors.lock().unwrap();
+        if errors.contains_key(ERRORS_DISABLED) {
+            return;
+        }
+        if let Some(count) = errors.get_mut(prefix.as_ref()) {
+            *count += 1;
+        } else if errors.len() < MAX_ERROR_PREFIXES {
+            errors.insert(prefix.into_owned(), 1);
+        } else {
+            errors.clear();
+            errors.insert(ERRORS_DISABLED.to_owned(), 1);
+        }
+    }
+
+    pub fn error_info(&self) -> String {
+        let mut report = String::from("# Errorstats\r\n");
+        for (prefix, count) in self.errors.lock().unwrap().iter() {
+            let _ = write!(report, "errorstat_{prefix}:count={count}\r\n");
+        }
+        report
+    }
+
     pub fn reset(&self) {
+        self.errors.lock().unwrap().clear();
         for row in self.rows.values() {
             for counter in [&row.calls, &row.nanos, &row.rejected, &row.failed]
                 .into_iter()
@@ -363,6 +403,31 @@ mod tests {
                 [500, 990, 999].map(|per_mille| percentile(&snapshot, per_mille) > 20_000_000);
             assert_eq!(found, slow, "{calls} calls");
         }
+    }
+
+    #[test]
+    fn too_many_error_prefixes_disable_errorstats_until_reset() {
+        let stats = CommandStats::default();
+        for index in 0..MAX_ERROR_PREFIXES {
+            stats.count_error(format!("-E{index} x\r\n").as_bytes());
+        }
+        // A known prefix still counts when the table is full.
+        stats.count_error(b"-E0\r\n");
+        assert_eq!(stats.error_info().lines().count(), 1 + MAX_ERROR_PREFIXES);
+        assert!(stats.error_info().contains("errorstat_E0:count=2\r\n"));
+
+        stats.count_error(b"-NEW x\r\n");
+        stats.count_error(b"-E0 x\r\n");
+        assert_eq!(
+            stats.error_info(),
+            "# Errorstats\r\nerrorstat_ERRORSTATS_DISABLED:count=1\r\n"
+        );
+        stats.reset();
+        stats.count_error(b"-E0 x\r\n");
+        assert_eq!(
+            stats.error_info(),
+            "# Errorstats\r\nerrorstat_E0:count=1\r\n"
+        );
     }
 
     #[test]

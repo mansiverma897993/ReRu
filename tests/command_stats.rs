@@ -370,6 +370,89 @@ fn rows_are_sorted_and_the_section_is_opt_in() {
 }
 
 #[test]
+fn error_replies_are_counted_by_prefix() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    client.call(&[b"SET", b"k", b"v"]);
+    reset(&mut client);
+    assert_eq!(info(&mut client, &[b"errorstats"]), "# Errorstats\r\n");
+
+    error_starts_with(client.call(&[b"NOPE"]), b"ERR");
+    error_starts_with(client.call(&[b"GET"]), b"ERR");
+    error_starts_with(client.call(&[b"LPUSH", b"k", b"x"]), b"WRONGTYPE");
+    // Errors nested in an EXEC reply count once each.
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(client.call(&[b"LPUSH", b"k", b"x"]), queued());
+    assert_eq!(client.call(&[b"INCR", b"k"]), queued());
+    assert!(matches!(client.call(&[b"EXEC"]), Reply::Array(Some(_))));
+    // A command refused at queue time counts once, and so does the abort.
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    error_starts_with(client.call(&[b"GET"]), b"ERR");
+    error_starts_with(client.call(&[b"EXEC"]), b"EXECABORT");
+    // These replies are not written by the usual dispatch path.
+    error_starts_with(client.call(&[b"RESET", b"x"]), b"ERR");
+    error_starts_with(client.call(&[b"SUBSCRIBE"]), b"ERR");
+    let mut subscriber = Client::new(&server);
+    subscriber.call(&[b"SUBSCRIBE", b"c"]);
+    error_starts_with(subscriber.call(&[b"GET", b"k"]), b"ERR");
+    error_starts_with(subscriber.call(&[b"EXEC"]), b"EXECABORT");
+    error_starts_with(subscriber.call(&[b"PING", b"a", b"b"]), b"ERR");
+    // An error counts even when the client asked for no reply.
+    client.send(&[b"CLIENT", b"REPLY", b"SKIP"]);
+    client.send(&[b"NOPE"]);
+    assert_eq!(client.call(&[b"PING"]), Reply::Simple("PONG".into()));
+
+    assert_eq!(
+        info(&mut client, &[b"errorstats"]),
+        "# Errorstats\r\nerrorstat_ERR:count=9\r\nerrorstat_EXECABORT:count=2\r\n\
+         errorstat_WRONGTYPE:count=2\r\n"
+    );
+    reset(&mut client);
+    assert_eq!(info(&mut client, &[b"errorstats"]), "# Errorstats\r\n");
+}
+
+#[test]
+fn errors_before_authentication_are_counted() {
+    let server = Server::start_with(&["--requirepass", "secret"]);
+    let mut client = Client::new(&server);
+    error_starts_with(client.call(&[b"GET", b"k"]), b"NOAUTH");
+    error_starts_with(client.call(&[b"MULTI"]), b"NOAUTH");
+    error_starts_with(client.call(&[b"AUTH", b"wrong"]), b"WRONGPASS");
+    assert_eq!(client.call(&[b"AUTH", b"secret"]), ok());
+    assert_eq!(
+        info(&mut client, &[b"errorstats"]),
+        "# Errorstats\r\nerrorstat_NOAUTH:count=2\r\nerrorstat_WRONGPASS:count=1\r\n"
+    );
+}
+
+#[test]
+fn errorstats_is_in_the_default_report() {
+    let server = Server::start();
+    let mut client = Client::new(&server);
+    error_starts_with(client.call(&[b"NOPE"]), b"ERR");
+    for sections in [
+        vec![],
+        vec![b"default".as_slice()],
+        vec![b"all"],
+        vec![b"everything"],
+        vec![b"ERRORSTATS"],
+        vec![b"errorstats", b"keyspace"],
+    ] {
+        let report = info(&mut client, &sections);
+        assert!(
+            report.contains("# Errorstats\r\nerrorstat_ERR:count=1\r\n"),
+            "{sections:?}"
+        );
+        if let Some((before, _)) = report.split_once("# Keyspace") {
+            assert!(before.ends_with("\r\n\r\n"), "{sections:?}");
+        }
+    }
+    for sections in [vec![b"stats".as_slice()], vec![b"commandstats"]] {
+        assert!(!info(&mut client, &sections).contains("Errorstats"));
+    }
+}
+
+#[test]
 fn writes_refused_by_a_replica_are_rejected() {
     let primary = Server::start();
     let port = primary.port.to_string();
@@ -445,6 +528,10 @@ fn counters_match_redis_reference() {
         redis.call(command);
     }
     assert_eq!(counts(&mut ours), counts(&mut redis));
+    assert_eq!(
+        info(&mut ours, &[b"errorstats"]),
+        info(&mut redis, &[b"errorstats"])
+    );
 
     for names in [
         &[b"set".as_slice(), b"GET", b"nope", b"", b"hget", b"get"][..],
