@@ -774,3 +774,191 @@ fn attributes_match_redis_reference() {
     }
     redis[0].call(&reset);
 }
+
+fn vinfo(quantization: &str, dimensions: i64, size: i64, attributes: i64) -> Reply {
+    let name = |text: &str| Reply::Simple(text.as_bytes().to_vec());
+    array(vec![
+        name("quant-type"),
+        name(quantization),
+        name("vector-dim"),
+        integer(dimensions),
+        name("size"),
+        integer(size),
+        name("attributes-count"),
+        integer(attributes),
+    ])
+}
+
+fn members(reply: Reply) -> Vec<Vec<u8>> {
+    let Reply::Array(Some(items)) = reply else {
+        panic!("expected array, got {reply:?}")
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Reply::Bulk(Some(member)) => member,
+            other => panic!("expected member, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn vinfo_vismember_and_vrandmember_match_redis() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+
+    assert_eq!(c.call(&[b"VINFO", b"missing"]), Reply::Array(None));
+    assert_eq!(c.call(&[b"VISMEMBER", b"missing", b"a"]), integer(0));
+    assert_eq!(c.call(&[b"VRANDMEMBER", b"missing"]), nil());
+    for count in ["0", "3", "-3", "9223372036854775807"] {
+        assert_eq!(
+            c.call(&[b"VRANDMEMBER", b"missing", count.as_bytes()]),
+            array(vec![])
+        );
+    }
+
+    let stored: [&[u8]; 3] = [b"a\0\r\n", b"b", b"\xff"];
+    for member in stored {
+        assert_eq!(
+            c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", member]),
+            integer(1)
+        );
+    }
+    assert_eq!(c.call(&[b"VINFO", b"v"]), vinfo("int8", 2, 3, 0));
+    assert_eq!(c.call(&[b"VSETATTR", b"v", b"b", b"{}"]), integer(1));
+    assert_eq!(c.call(&[b"vinfo", b"v"]), vinfo("int8", 2, 3, 1));
+    assert_eq!(
+        c.call(&[b"VADD", b"f", b"VALUES", b"3", b"1", b"0", b"0", b"a", b"NOQUANT"]),
+        integer(1)
+    );
+    assert_eq!(c.call(&[b"VINFO", b"f"]), vinfo("f32", 3, 1, 0));
+
+    for member in stored {
+        assert_eq!(c.call(&[b"VISMEMBER", b"v", member]), integer(1));
+    }
+    assert_eq!(c.call(&[b"vismember", b"v", b"a"]), integer(0));
+
+    let mut all: Vec<Vec<u8>> = stored.iter().map(|member| member.to_vec()).collect();
+    all.sort();
+    let Reply::Bulk(Some(member)) = c.call(&[b"VRANDMEMBER", b"v"]) else {
+        panic!("expected one member")
+    };
+    assert!(all.contains(&member));
+    assert_eq!(c.call(&[b"vrandmember", b"v", b"0"]), array(vec![]));
+    let mut two = members(c.call(&[b"VRANDMEMBER", b"v", b"2"]));
+    assert_eq!(two.len(), 2);
+    two.sort();
+    two.dedup();
+    assert_eq!(two.len(), 2);
+    assert!(two.iter().all(|member| all.contains(member)));
+    for count in ["3", "10", "9223372036854775807"] {
+        let mut picked = members(c.call(&[b"VRANDMEMBER", b"v", count.as_bytes()]));
+        picked.sort();
+        assert_eq!(picked, all);
+    }
+    let repeated = members(c.call(&[b"VRANDMEMBER", b"v", b"-10"]));
+    assert_eq!(repeated.len(), 10);
+    assert!(repeated.iter().all(|member| all.contains(member)));
+}
+
+#[test]
+fn vector_inspection_errors_match_redis() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.call(&[b"SET", b"s", b"value"]), ok());
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", b"a"]),
+        integer(1)
+    );
+
+    let wrong_type = error(b"WRONGTYPE Operation against a key holding the wrong kind of value");
+    for command in [
+        &[b"VINFO".as_slice(), b"s"][..],
+        &[b"VISMEMBER", b"s", b"a"],
+        &[b"VRANDMEMBER", b"s"],
+        &[b"VRANDMEMBER", b"s", b"1"],
+        &[b"VRANDMEMBER", b"s", b"-1"],
+    ] {
+        assert_eq!(c.call(command), wrong_type);
+    }
+    // Redis answers a zero count before it looks at the key.
+    assert_eq!(c.call(&[b"VRANDMEMBER", b"s", b"0"]), array(vec![]));
+
+    // A bad count is reported before the key's type.
+    for count in ["", "x", "1.5", "+1", "01", "-0", "9223372036854775808"] {
+        for key in [b"v".as_slice(), b"s", b"missing"] {
+            assert_eq!(
+                c.call(&[b"VRANDMEMBER", key, count.as_bytes()]),
+                error(b"ERR COUNT value is not an integer")
+            );
+        }
+    }
+    assert_eq!(
+        c.call(&[b"VRANDMEMBER", b"s", b"-9223372036854775808"]),
+        error(b"ERR COUNT value is out of range")
+    );
+    assert_eq!(
+        c.call(&[b"VRANDMEMBER", b"v", b"-1000001"]),
+        error(b"ERR count exceeds ReRu limit")
+    );
+
+    for command in [
+        &[b"VINFO".as_slice()][..],
+        &[b"VINFO", b"v", b"x"],
+        &[b"VISMEMBER", b"v"],
+        &[b"VISMEMBER", b"v", b"a", b"x"],
+        &[b"VRANDMEMBER"],
+        &[b"VRANDMEMBER", b"v", b"1", b"x"],
+    ] {
+        let expected = format!(
+            "ERR wrong number of arguments for '{}' command",
+            String::from_utf8_lossy(command[0])
+        );
+        assert_eq!(c.call(command), error(expected.as_bytes()));
+    }
+}
+
+#[test]
+fn vector_inspection_works_on_a_read_only_replica() {
+    let primary = common::Server::start();
+    let mut c = Client::new(&primary);
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", b"a\0"]),
+        integer(1)
+    );
+    let port = primary.port.to_string();
+    let replica = common::Server::start_with(&["--replicaof", "127.0.0.1", &port]);
+    let mut rc = Client::new(&replica);
+    eventually(|| rc.call(&[b"VCARD", b"v"]) == integer(1));
+    assert!(matches!(
+        rc.call(&[b"VREM", b"v", b"a\0"]),
+        Reply::Error(e) if e.starts_with(b"READONLY ")
+    ));
+    assert_eq!(rc.call(&[b"VINFO", b"v"]), vinfo("int8", 2, 1, 0));
+    assert_eq!(rc.call(&[b"VISMEMBER", b"v", b"a\0"]), integer(1));
+    assert_eq!(rc.call(&[b"VRANDMEMBER", b"v"]), bulk(b"a\0"));
+    assert_eq!(
+        rc.call(&[b"VRANDMEMBER", b"v", b"-2"]),
+        array(vec![bulk(b"a\0"), bulk(b"a\0")])
+    );
+}
+
+#[test]
+fn vrandmember_refuses_a_reply_over_the_byte_limit() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    let member = vec![b'm'; 1024];
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", &member]),
+        integer(1)
+    );
+    // Within the count cap, but about 300 MB once encoded.
+    assert_eq!(
+        c.call(&[b"VRANDMEMBER", b"v", b"-300000"]),
+        error(b"ERR reply exceeds ReRu limit")
+    );
+    assert_eq!(
+        c.call(&[b"VRANDMEMBER", b"v", b"-2"]),
+        array(vec![bulk(&member), bulk(&member)])
+    );
+}

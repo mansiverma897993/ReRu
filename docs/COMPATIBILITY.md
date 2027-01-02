@@ -16,7 +16,7 @@ tests; it does not certify complete compatibility with Redis.
 | Hashes | `HSET`, `HMSET`, `HSETNX`, `HGET`, `HGETDEL`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETEX`, `HSETEX` | Binary fields/values, multiple field updates, missing-field nil replies, increments, cursor iteration, per-field expiry and conditional TTL changes; HSETEX/HGETEX/HEXPIRE accept options before or after FIELDS, field deadlines use Redis's 46-bit millisecond cap, HTTL rounds up, and HEXPIRETIME rounds the absolute second up |
 | Sets | `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SUNIONCARD`, `SINTER`, `SINTERCARD`, `SDIFF`, `SDIFFCARD`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SSCAN` | Binary members, deduplication, membership, cardinality, random selection, atomic moves, set algebra and cursor iteration; exact SINTERCARD/SUNIONCARD/SDIFFCARD with LIMIT |
 | Sorted sets | `ZADD`, `ZINCRBY`, `ZCARD`, `ZSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGESTORE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZCOUNT`, `ZLEXCOUNT`, `ZREM`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYLEX`, `ZMSCORE`, `ZSCAN`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZDIFF`, `ZDIFFSTORE`, `ZINTERCARD` | Score-ordered members, rank, score and lex ranges, ZADD NX/XX/GT/LT/CH/INCR, cursor iteration, range removal, ordered and multi-key blocking pops, weighted algebra and destination storing |
-| Vector sets | `VADD`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VREM`, `VSETATTR`, `VSIM` | Bounded VALUES/FP32 inserts, Q8 or NOQUANT storage, binary members, one attribute per member, exact `VSIM ... TRUTH` with COUNT and WITHSCORES |
+| Vector sets | `VADD`, `VCARD`, `VDIM`, `VEMB`, `VGETATTR`, `VINFO`, `VISMEMBER`, `VRANDMEMBER`, `VREM`, `VSETATTR`, `VSIM` | Bounded VALUES/FP32 inserts, Q8 or NOQUANT storage, binary members, one attribute per member, exact `VSIM ... TRUTH` with COUNT and WITHSCORES |
 | Bitmaps | `SETBIT`, `GETBIT`, `BITCOUNT`, `BITOP`, `BITPOS`, `BITFIELD`, `BITFIELD_RO` | Bitmaps stored as strings, byte/bit count ranges, AND/OR/XOR/NOT; bitfield GET/SET/INCRBY, signed/unsigned widths, `#` offsets and WRAP/SAT/FAIL overflow modes |
 | HyperLogLog | `PFADD`, `PFCOUNT`, `PFMERGE` | Approximate distinct counts, multi-key unions, binary members, Redis dense/sparse interchange, cached cardinality |
 | Geospatial | `GEOADD`, `GEOPOS`, `GEOHASH`, `GEODIST`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS`, `GEORADIUSBYMEMBER`, `GEORADIUS_RO`, `GEORADIUSBYMEMBER_RO` | Geo points use sorted-set scores; NX/XX/CH, positions and distances, radius/box search, sort/count, decorated results, and destination storing |
@@ -56,9 +56,9 @@ entries, and `COMMAND COUNT` counts those entries. Redis documents
 [`XINFO HELP`](https://redis.io/docs/latest/commands/xinfo-help/) return RESP2
 arrays of simple strings with ReRu's supported stream syntax.
 
-ReRu lists **291 commands and subcommands**. Of these, **280 match (61%)** the
+ReRu lists **294 commands and subcommands**. Of these, **280 match (61%)** the
 459 entries in the pinned Redis 8.10.2 command JSON inventory. This reference
-inventory excludes the eight vector commands and the three JSON module commands. This measures command names.
+inventory excludes the eleven vector commands and the three JSON module commands. This measures command names.
 Run
 `powershell -File scripts/command_coverage.ps1 -RedisSource PATH_TO_REDIS_8_10_2`
 from the repository root to reproduce the count. Many options and error cases
@@ -564,6 +564,17 @@ cannot be mixed in one set. `VEMB` returns reconstructed values or `RAW`
 representation; `VSIM ... TRUTH` scans every member and supports `COUNT` and
 `WITHSCORES`. Empty sets disappear when their last member is removed.
 
+`VISMEMBER` returns 1 or 0, and 0 for a missing key. `VRANDMEMBER` returns one
+member, or an array when a count is given: a positive count returns distinct
+members, and a negative count may repeat them. As in Redis 8.10.2, a zero count
+returns an empty array even if the key holds another type. Negative counts below
+-1,000,000 are refused. ReRu also refuses, with
+`ERR reply exceeds ReRu limit`, any count whose encoded array reply would be over
+256 MiB (268,435,456 bytes); Redis has no such limit. `VINFO` returns `quant-type` (`int8` or `f32`),
+`vector-dim`, `size` and `attributes-count`, and a null array for a missing key.
+ReRu has no HNSW graph, so `hnsw-m`, `max-level` and `hnsw-max-node-uid` are
+omitted, as are `projection-input-dim` and `vset-uid`.
+
 `VSETATTR` stores one attribute per member, and `VGETATTR` returns it, or nil if
 the member has none. As in Redis 8.10.2, the text is kept exactly as sent, with
 no check that it is valid JSON. An empty string removes it, `VADD` on an existing
@@ -590,7 +601,10 @@ Behavior references: [vector sets](https://redis.io/docs/latest/develop/data-typ
 [VADD](https://redis.io/docs/latest/commands/vadd/),
 [VEMB](https://redis.io/docs/latest/commands/vemb/),
 [VSETATTR](https://redis.io/docs/latest/commands/vsetattr/),
-[VGETATTR](https://redis.io/docs/latest/commands/vgetattr/), and
+[VGETATTR](https://redis.io/docs/latest/commands/vgetattr/),
+[VINFO](https://redis.io/docs/latest/commands/vinfo/),
+[VISMEMBER](https://redis.io/docs/latest/commands/vismember/),
+[VRANDMEMBER](https://redis.io/docs/latest/commands/vrandmember/), and
 [VSIM](https://redis.io/docs/latest/commands/vsim/).
 
 ## HyperLogLog
