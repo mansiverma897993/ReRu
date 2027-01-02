@@ -21,6 +21,9 @@ from upstream documentation; the project does not translate Redis source.
 
 ## Compatibility target
 
+The [1.0 support scope and release checks](RELEASE_1_0.md) define the
+standalone cache milestone. Broader Redis coverage remains on this roadmap.
+
 - Use a pinned Redis release for each compatibility test suite so behavior does
   not change during implementation.
 - Match RESP replies, errors, binary strings, expiry, and command edge cases.

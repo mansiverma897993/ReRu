@@ -6,6 +6,9 @@ ReRu is a Redis-compatible server written in Rust for development and
 compatibility testing. This preview expands command support and improves
 persistence recovery and operations.
 
+See the [1.0 support scope and release checks](RELEASE_1_0.md) for the
+planned standalone cache profile and the evidence required before publication.
+
 ## Highlights
 
 - **Persistence.** AOF recovery tracks the last safe write boundary and blocks
