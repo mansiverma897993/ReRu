@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // SPDX-License-Identifier: AGPL-3.0-only
 #[path = "common/client.rs"]
 mod client;
@@ -939,5 +940,25 @@ fn vector_inspection_works_on_a_read_only_replica() {
     assert_eq!(
         rc.call(&[b"VRANDMEMBER", b"v", b"-2"]),
         array(vec![bulk(b"a\0"), bulk(b"a\0")])
+    );
+}
+
+#[test]
+fn vrandmember_refuses_a_reply_over_the_byte_limit() {
+    let server = common::Server::start();
+    let mut c = Client::new(&server);
+    let member = vec![b'm'; 1024];
+    assert_eq!(
+        c.call(&[b"VADD", b"v", b"VALUES", b"2", b"1", b"0", &member]),
+        integer(1)
+    );
+    // Within the count cap, but about 300 MB once encoded.
+    assert_eq!(
+        c.call(&[b"VRANDMEMBER", b"v", b"-300000"]),
+        error(b"ERR reply exceeds ReRu limit")
+    );
+    assert_eq!(
+        c.call(&[b"VRANDMEMBER", b"v", b"-2"]),
+        array(vec![bulk(&member), bulk(&member)])
     );
 }

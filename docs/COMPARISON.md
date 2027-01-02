@@ -40,7 +40,9 @@ Three more servers that speak the Redis protocol:
 
 - **Small and readable.** About 12,500 lines of Rust in `src/` (about 21,000
   with tests), one runtime dependency (`subtle`), no async runtime, and
-  `#![forbid(unsafe_code)]` in both crates. Every subsystem is a plain module with its own tests.
+  `#![forbid(unsafe_code)]` in the library and binary crates, all integration
+  test crates under `tests/`, and the RESP parser fuzz target. Every subsystem
+  is a plain module with its own tests.
 - **Deliberately serialised.** One `command_gate` mutex runs commands one at a
   time, and each connection owns an OS thread. That keeps the code simple and
   makes ordering easy to reason about. It is also why ReRu falls behind Redis at

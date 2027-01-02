@@ -5,6 +5,9 @@ use std::collections::{hash_map::RandomState, HashMap};
 use std::hash::BuildHasher;
 
 pub const MAX_DIMENSIONS: usize = 65_536;
+/// Largest encoded array VRANDMEMBER builds. A negative count repeats members,
+/// so the count cap alone does not bound the reply.
+const MAX_RANDOM_REPLY: usize = protocol::MAX_BULK;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Quantization {
@@ -171,8 +174,8 @@ fn random_members(set: Option<&VectorSet>, count: Option<i64>) -> Vec<u8> {
         if count.unsigned_abs() > 1_000_000 {
             return protocol::error("count exceeds ReRu limit");
         }
-        let picked: Vec<Vec<u8>> = (0..count.unsigned_abs()).map(|i| pick(i).clone()).collect();
-        return protocol::array(&picked);
+        let count = count.unsigned_abs();
+        return random_array(count as usize, (0..count).map(pick));
     }
     // Partial Fisher-Yates: shuffle only as many members as are returned.
     let wanted = usize::try_from(count).map_or(members.len(), |n| n.min(members.len()));
@@ -180,8 +183,30 @@ fn random_members(set: Option<&VectorSet>, count: Option<i64>) -> Vec<u8> {
         let left = (members.len() - i) as u64;
         members.swap(i, i + (random.hash_one(i) % left) as usize);
     }
-    let picked: Vec<Vec<u8>> = members[..wanted].iter().map(|m| (*m).clone()).collect();
-    protocol::array(&picked)
+    random_array(wanted, members[..wanted].iter().copied())
+}
+
+/// Encodes `count` borrowed members as a RESP array. The size is added up first,
+/// so an oversized reply is refused before it is allocated.
+fn random_array<'a>(count: usize, members: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Vec<u8> {
+    let header = format!("*{count}\r\n");
+    let mut size = header.len();
+    for member in members.clone() {
+        let digits = member.len().checked_ilog10().unwrap_or(0) as usize + 1;
+        // `$`, the length, the member and two CRLFs.
+        size += 5 + digits + member.len();
+        if size > MAX_RANDOM_REPLY {
+            return protocol::error("reply exceeds ReRu limit");
+        }
+    }
+    let mut reply = Vec::with_capacity(size);
+    reply.extend_from_slice(header.as_bytes());
+    for member in members {
+        reply.extend_from_slice(format!("${}\r\n", member.len()).as_bytes());
+        reply.extend_from_slice(member);
+        reply.extend_from_slice(b"\r\n");
+    }
+    reply
 }
 
 fn info(set: &VectorSet) -> Vec<u8> {

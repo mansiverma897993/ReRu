@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // SPDX-License-Identifier: AGPL-3.0-only
 #[path = "common/client.rs"]
 #[allow(dead_code)]
@@ -199,15 +200,28 @@ fn wait_until_blocked(observer: &mut Client) {
     }
 }
 
-/// Block, send another command while blocked, then close. The unread command
-/// sits in front of the close in the socket.
+const INPUT_LIMIT: usize = 1024 * 1024;
+
+// Size the whole RESP command, including the bulk length and trailing CRLF.
+fn queue_set(worker: &mut Client, bytes: usize) {
+    let mut value = vec![b'x'; bytes];
+    let overhead = request(&[b"SET", b"after-close", &value]).len() - bytes;
+    value.truncate(bytes - overhead);
+    let command = [b"SET".as_slice(), b"after-close", &value];
+    assert_eq!(request(&command).len(), bytes);
+    worker.send(&command);
+}
+
+/// Exercise both a short pipeline hiding a FIN and one just over the limit.
 fn block_then_send_and_disconnect(server: &Server, observer: &mut Client, args: &[&[u8]]) {
-    let mut socket = blocked(server, args);
-    wait_until_blocked(observer);
-    socket
-        .write_all(&request(&[b"RPUSH", b"after-close", b"ran"]))
-        .unwrap();
-    disconnect(socket);
+    for bytes in [64, INPUT_LIMIT + 1] {
+        let mut worker = Client::new(server);
+        worker.send(args);
+        wait_until_blocked(observer);
+        queue_set(&mut worker, bytes);
+        drop(worker);
+        wait_for_one_client(observer);
+    }
 }
 
 #[test]
@@ -228,7 +242,6 @@ fn unread_commands_do_not_hide_a_disconnect_from_list_and_sorted_set_waiters() {
         ],
     ] {
         block_then_send_and_disconnect(&server, &mut writer, &command);
-        wait_for_one_client(&mut writer);
         assert_eq!(writer.call(&[b"RPUSH", b"list", b"job"]), integer(1));
         assert_eq!(writer.call(&[b"LPOP", b"list"]), bulk(b"job"));
         assert_eq!(writer.call(&[b"LLEN", b"destination"]), integer(0));
@@ -239,7 +252,6 @@ fn unread_commands_do_not_hide_a_disconnect_from_list_and_sorted_set_waiters() {
         vec![b"BZMPOP".as_slice(), b"0", b"1", b"zset", b"MIN"],
     ] {
         block_then_send_and_disconnect(&server, &mut writer, &command);
-        wait_for_one_client(&mut writer);
         assert_eq!(writer.call(&[b"ZADD", b"zset", b"1", b"job"]), integer(1));
         assert_eq!(
             writer.call(&[b"ZPOPMIN", b"zset"]),
@@ -273,7 +285,6 @@ fn unread_commands_do_not_hide_a_disconnect_from_stream_waiters() {
             b">",
         ],
     );
-    wait_for_one_client(&mut writer);
     assert_eq!(
         writer.call(&[b"XADD", b"stream", b"1-0", b"field", b"value"]),
         bulk(b"1-0")
@@ -289,8 +300,7 @@ fn unread_commands_do_not_hide_a_disconnect_from_stream_waiters() {
 fn commands_sent_while_blocked_run_in_order_after_the_reply() {
     let server = Server::start();
     let mut writer = Client::new(&server);
-    // The larger batch is more than the server keeps while a client is blocked.
-    for (count, payload) in [(500, 10), (40, 60_000)] {
+    for (count, payload) in [(500, 10), (40, 24_000)] {
         let mut worker = Client::new(&server);
         worker.send(&[b"BLPOP", b"queue", b"0"]);
         wait_until_blocked(&mut writer);
@@ -360,31 +370,33 @@ fn a_blocked_client_that_keeps_sending_does_not_stall_others() {
 }
 
 #[test]
-fn input_kept_for_a_blocked_client_is_bounded() {
-    const LIMIT: usize = 64 * 1024 * 1024;
+fn a_live_client_can_queue_exactly_one_mib_while_blocked() {
     let server = Server::start();
-    let mut observer = Client::new(&server);
-    let mut socket = blocked(&server, &[b"BLPOP", b"queue", b"0"]);
-    wait_until_blocked(&mut observer);
-    socket
-        .set_write_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    // Sending stops once the server's buffer and the socket buffers are full.
-    let chunk = vec![b'\n'; 64 * 1024];
-    let mut sent = 0;
-    while sent < LIMIT {
-        match socket.write(&chunk) {
-            Ok(count) => sent += count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-    assert!(sent < LIMIT, "the server kept reading while blocked");
+    let mut writer = Client::new(&server);
+    let mut worker = Client::new(&server);
+    worker.send(&[b"BLPOP", b"queue", b"0"]);
+    wait_until_blocked(&mut writer);
+    queue_set(&mut worker, INPUT_LIMIT);
+    assert_eq!(writer.call(&[b"EXISTS", b"after-close"]), integer(0));
+    assert_eq!(writer.call(&[b"RPUSH", b"queue", b"job"]), integer(1));
+    assert_eq!(worker.read(), array(vec![bulk(b"queue"), bulk(b"job")]));
+    assert_eq!(worker.read(), ok());
+    assert_eq!(writer.call(&[b"EXISTS", b"after-close"]), integer(1));
+}
+
+#[test]
+fn one_byte_over_the_limit_cancels_the_wait_even_without_a_disconnect() {
+    let server = Server::start();
+    let mut writer = Client::new(&server);
+    let mut worker = Client::new(&server);
+    worker.send(&[b"BLPOP", b"queue", b"0"]);
+    wait_until_blocked(&mut writer);
+    queue_set(&mut worker, INPUT_LIMIT + 1);
+    worker.assert_closed();
+    wait_for_one_client(&mut writer);
+    assert_eq!(writer.call(&[b"EXISTS", b"after-close"]), integer(0));
+    assert_eq!(writer.call(&[b"RPUSH", b"queue", b"job"]), integer(1));
+    assert_eq!(writer.call(&[b"LPOP", b"queue"]), bulk(b"job"));
+    let logs = server.logs();
+    assert!(!logs.contains("client error:"), "{logs}");
 }

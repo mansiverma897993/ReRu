@@ -12,7 +12,13 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 - `VINFO`, `VISMEMBER` and `VRANDMEMBER` for vector sets. `VINFO` reports only
   `quant-type`, `vector-dim`, `size` and `attributes-count`, as ReRu has no HNSW
-  graph.
+  graph. `VRANDMEMBER` refuses an array reply over 256 MiB.
+
+### Fixed
+
+- A disconnected client can no longer take data when a large pipeline hides
+  the disconnect. If the probe reads more than 1 MiB while blocked, ReRu
+  cancels the wait and closes the connection, even for a live client (#313).
 
 ## [0.1.0-alpha.3] - 2027-01-01
 

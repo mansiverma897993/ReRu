@@ -23,8 +23,7 @@ const READ_POLL: Option<Duration> = if cfg!(windows) {
     None
 };
 
-// Roughly the most input kept for a blocked client. A close behind more unread
-// data than this stays hidden until the wait ends.
+// A blocked client may queue this many bytes. Further input cancels the wait.
 const MAX_PENDING_INPUT: usize = 1024 * 1024;
 
 // A client that keeps sending must not hold up its own wait, or the waiters
@@ -406,13 +405,15 @@ impl<'a> DisconnectProbe<'a> {
         let mut chunk = [0; 4096];
         let started = Instant::now();
         let closed = loop {
-            if pending.len() >= MAX_PENDING_INPUT {
-                break is_closed(self.0.socket.peek(&mut chunk[..1]));
-            }
-            match (&self.0.socket).read(&mut chunk) {
+            // At the limit, still read one byte to distinguish an idle socket
+            // from overflow or EOF. Never append that extra byte.
+            let remaining = MAX_PENDING_INPUT - pending.len();
+            let size = remaining.clamp(1, chunk.len());
+            match (&self.0.socket).read(&mut chunk[..size]) {
+                Ok(count) if count > remaining => break true,
                 Ok(count) if count > 0 => {
                     pending.extend(&chunk[..count]);
-                    if started.elapsed() >= MAX_DRAIN_TIME {
+                    if pending.len() < MAX_PENDING_INPUT && started.elapsed() >= MAX_DRAIN_TIME {
                         break false;
                     }
                 }
@@ -516,5 +517,41 @@ pub struct Permit(Arc<Limits>);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_full_pending_buffer_keeps_an_idle_client_until_the_next_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        let mut sender = TcpStream::connect(local).unwrap();
+        let (socket, peer) = listener.accept().unwrap();
+        let registry = Registry::default();
+        let registration = registry.register(1, peer, local, &socket).unwrap();
+        let probe = registration.disconnect_probe().unwrap();
+        let _blocked = probe.begin_block();
+        let pending = &registration.client.pending;
+        pending.lock().unwrap().resize(MAX_PENDING_INPUT, b'x');
+
+        assert!(!probe.disconnected());
+        assert!(!probe.killed());
+        assert_eq!(pending.lock().unwrap().len(), MAX_PENDING_INPUT);
+
+        sender.write_all(b"!").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !probe.disconnected() {
+            assert!(
+                Instant::now() < deadline,
+                "overflow did not cancel the wait"
+            );
+        }
+        assert!(probe.killed());
+        assert_eq!(pending.lock().unwrap().len(), MAX_PENDING_INPUT);
     }
 }

@@ -17,8 +17,9 @@ ReRu is a single binary with a deliberately small runtime:
   reproduces that property without an event loop.
 - **No async runtime.** Blocking commands park on a `Condvar`
   (`SharedStore::changed`) instead of an async reactor. While waiting, a bounded
-  socket read checks for disconnects without adding monitor threads. Commands
-  that arrive during the wait are kept, up to about 1 MiB, and run afterwards.
+  socket read checks for disconnects without adding monitor threads. The probe
+  keeps up to 1 MiB for the command reader. One more byte during the wait
+  cancels it and closes the connection without running the buffered commands.
 - **One registry of live sockets.** `CLIENT KILL` marks matching connections
   for cancellation and shuts down their sockets. Blocked commands check the
   mark after acquiring the command gate. A matching caller shuts down through

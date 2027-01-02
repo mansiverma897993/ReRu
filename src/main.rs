@@ -2455,7 +2455,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             }
         } else if command[0].eq_ignore_ascii_case(b"XREADGROUP") {
             let probe = client.disconnect_probe()?;
-            stream_groups::blocking_read(&command, &store, &probe)?
+            let response = stream_groups::blocking_read(&command, &store, &probe)?;
+            if probe.killed() {
+                break;
+            }
+            response
         } else if command[0].eq_ignore_ascii_case(b"BLPOP")
             || command[0].eq_ignore_ascii_case(b"BRPOP")
             || command[0].eq_ignore_ascii_case(b"BLMOVE")
@@ -2484,6 +2488,11 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 if let Err(error) = save_and_publish(&store) {
                     response = misconf(&error);
                 }
+            }
+            // A disconnect or input overflow cancels the wait. Don't send
+            // the internal null reply as if the command had timed out.
+            if probe.killed() {
+                break;
             }
             response
         } else {

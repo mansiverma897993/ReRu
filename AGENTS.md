@@ -21,9 +21,10 @@ repository. Human contributors should read [CONTRIBUTING.md](CONTRIBUTING.md).
    has one runtime dependency by design.
 3. **No async runtime.** Commands run under the shared `command_gate`; blocking
    commands wait on the `changed` condition variable.
-4. **No `unsafe`.** Both crates declare `#![forbid(unsafe_code)]`, which an
-   `#[allow]` cannot relax. A change that needs `unsafe` needs a maintainer
-   decision to change the attribute first.
+4. **No `unsafe`.** The library and binary crates, every integration test
+   crate under `tests/`, and the RESP parser fuzz target declare
+   `#![forbid(unsafe_code)]`, which an `#[allow]` cannot relax. A change
+   that needs `unsafe` needs a maintainer decision to change the attribute first.
 5. **Test before claiming done.** A command is not implemented until an
    integration test in `tests/` asserts its exact RESP replies and at least one
    error case.
