@@ -283,6 +283,10 @@ Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
 
 ## Project status
 
+The [1.0 support scope and release checks](docs/RELEASE_1_0.md) target a
+standalone, in-memory RESP2 cache on a trusted network. On-disk persistence,
+replication and manual Cluster migration remain preview features.
+
 ReRu is suitable for development and compatibility experiments, not production
 use. Remaining work includes multi-user ACLs, TLS, RESP3, Lua and functions, newer stream features,
 `PSYNC`, dynamic clustering and failover, complete RDB/AOF compatibility, and
