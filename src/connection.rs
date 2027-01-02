@@ -20,6 +20,7 @@ pub struct Session {
     local: SocketAddr,
     created: Instant,
     reply_mode: ReplyMode,
+    no_touch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
             Some(b"SETNAME") => command.len() == 3,
             Some(b"SETINFO") => command.len() == 4,
             Some(b"REPLY") => command.len() == 3,
+            Some(b"NO-TOUCH") => command.len() == 3,
             Some(b"UNBLOCK") => matches!(command.len(), 3 | 4),
             Some(b"KILL") => command.len() >= 3,
             Some(b"LIST") => true,
@@ -61,6 +63,8 @@ pub fn client_subcommand_name(command: &[Vec<u8>]) -> Option<&'static str> {
         Some("client|list")
     } else if subcommand.eq_ignore_ascii_case(b"REPLY") {
         Some("client|reply")
+    } else if subcommand.eq_ignore_ascii_case(b"NO-TOUCH") {
+        Some("client|no-touch")
     } else if subcommand.eq_ignore_ascii_case(b"UNBLOCK") {
         Some("client|unblock")
     } else {
@@ -76,6 +80,7 @@ fn client_help() -> Vec<u8> {
         "CLIENT INFO",
         "CLIENT KILL <ip:port> | ID <id> | ADDR <ip:port> | SKIPME YES|NO (filters may be combined)",
         "CLIENT LIST [ID <id> [<id> ...] | TYPE NORMAL|MASTER|REPLICA|SLAVE|PUBSUB]",
+        "CLIENT NO-TOUCH ON|OFF",
         "CLIENT REPLY ON|OFF|SKIP",
         "CLIENT SETINFO LIB-NAME|LIB-VER <value>",
         "CLIENT SETNAME <name>",
@@ -124,6 +129,7 @@ impl Session {
             local: stream.local_addr()?,
             created: Instant::now(),
             reply_mode: ReplyMode::On,
+            no_touch: false,
         })
     }
 
@@ -149,6 +155,8 @@ impl Session {
         // The socket ID and library identity survive RESET, as in Redis.
         client.set_name(b"");
         self.reply_mode = ReplyMode::On;
+        self.no_touch = false;
+        crate::eviction::set_client_no_touch(false);
     }
 
     /// Consume a pending SKIP before dispatch. A valid CLIENT REPLY action can
@@ -236,6 +244,19 @@ impl Session {
                         Some(field) => { field.clone_from(&c[3]); b"+OK\r\n".to_vec() }
                     }
                 }
+                b"NO-TOUCH" => match c[2].to_ascii_uppercase().as_slice() {
+                    b"ON" => {
+                        self.no_touch = true;
+                        crate::eviction::set_client_no_touch(true);
+                        b"+OK\r\n".to_vec()
+                    }
+                    b"OFF" => {
+                        self.no_touch = false;
+                        crate::eviction::set_client_no_touch(false);
+                        b"+OK\r\n".to_vec()
+                    }
+                    _ => protocol::error("syntax error"),
+                },
                 b"REPLY" => match c[2].to_ascii_uppercase().as_slice() {
                     b"ON" => { self.reply_mode = ReplyMode::On; b"+OK\r\n".to_vec() }
                     b"OFF" => { self.reply_mode = ReplyMode::Off; b"+OK\r\n".to_vec() }

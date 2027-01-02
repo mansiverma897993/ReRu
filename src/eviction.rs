@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::{mark_evicted, protocol, Entry, Store, Value};
+use std::cell::Cell;
 use std::collections::{hash_map::RandomState, HashMap};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+
+thread_local! {
+    static CLIENT_NO_TOUCH: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_client_no_touch(no_touch: bool) {
+    CLIENT_NO_TOUCH.with(|flag| flag.set(no_touch));
+}
+
+pub fn client_no_touch() -> bool {
+    CLIENT_NO_TOUCH.with(Cell::get)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Policy {
@@ -522,6 +535,9 @@ impl Eviction {
 
     /// Whether reads have to be recorded for a policy that may need them.
     pub fn tracks_access(&self) -> bool {
+        if client_no_touch() {
+            return false;
+        }
         let settings = self.settings();
         settings.maxmemory != 0 && settings.policy != Policy::NoEviction
     }
@@ -668,6 +684,9 @@ impl Eviction {
     /// A read of a live key. `touch` finds the keys among the arguments; a
     /// command that reads others records them itself.
     pub fn record_access(&self, key: &[u8], now: Instant) {
+        if client_no_touch() {
+            return;
+        }
         let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         let mut accesses = self.accesses.lock().unwrap();
         let access = accesses.entry(key.to_vec()).or_insert(Access {

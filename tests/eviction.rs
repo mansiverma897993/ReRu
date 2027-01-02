@@ -419,3 +419,106 @@ fn pubsub_help_does_not_refresh_a_key_named_help() {
     assert_eq!(client.call(&[b"GET", b"HELP"]), Reply::Bulk(None));
     assert_eq!(client.call(&[b"GET", b"hot"]), bulk(&value));
 }
+
+#[test]
+fn client_no_touch_preserves_lru_victim_while_normal_client_refreshes_recency() {
+    let server = Server::start_with(&["--maxmemory", "330", "--maxmemory-policy", "allkeys-lru"]);
+    let mut inspector = Client::new(&server);
+    let mut normal = Client::new(&server);
+    let value = vec![b'x'; 100];
+
+    assert!(matches!(
+        inspector.call(&[b"CLIENT", b"NO-TOUCH"]),
+        Reply::Error(msg) if String::from_utf8_lossy(&msg).contains("wrong number of arguments")
+    ));
+    assert!(matches!(
+        inspector.call(&[b"CLIENT", b"NO-TOUCH", b"MAYBE"]),
+        Reply::Error(msg) if String::from_utf8_lossy(&msg).contains("syntax error")
+    ));
+
+    assert_eq!(normal.call(&[b"SET", b"a", &value]), ok());
+    assert_eq!(normal.call(&[b"SET", b"b", &value]), ok());
+
+    assert_eq!(inspector.call(&[b"CLIENT", b"NO-TOUCH", b"ON"]), ok());
+    assert_eq!(inspector.call(&[b"GET", b"a"]), bulk(&value));
+    assert_eq!(inspector.call(&[b"TOUCH", b"a"]), Reply::Integer(1));
+    assert_eq!(normal.call(&[b"GET", b"b"]), bulk(&value));
+
+    assert_eq!(normal.call(&[b"SET", b"c", &value]), ok());
+    assert_eq!(normal.call(&[b"GET", b"a"]), Reply::Bulk(None));
+    assert_eq!(normal.call(&[b"GET", b"b"]), bulk(&value));
+    assert_eq!(normal.call(&[b"GET", b"c"]), bulk(&value));
+}
+
+#[test]
+fn client_no_touch_preserves_lfu_frequency_and_clears_on_off_and_reset() {
+    let server = Server::start_with(&["--maxmemory", "340", "--maxmemory-policy", "allkeys-lfu"]);
+    let mut inspector = Client::new(&server);
+    let mut normal = Client::new(&server);
+    let value = vec![b'v'; 100];
+
+    assert_eq!(normal.call(&[b"SET", b"cold", &value]), ok());
+    assert_eq!(normal.call(&[b"SET", b"hot", &value]), ok());
+
+    assert_eq!(inspector.call(&[b"CLIENT", b"NO-TOUCH", b"ON"]), ok());
+    for _ in 0..8 {
+        assert_eq!(inspector.call(&[b"GET", b"cold"]), bulk(&value));
+    }
+    for _ in 0..3 {
+        assert_eq!(normal.call(&[b"GET", b"hot"]), bulk(&value));
+    }
+    assert_eq!(normal.call(&[b"SET", b"new", &value]), ok());
+    assert_eq!(normal.call(&[b"GET", b"cold"]), Reply::Bulk(None));
+    assert_eq!(normal.call(&[b"GET", b"hot"]), bulk(&value));
+}
+
+#[test]
+fn client_no_touch_resets_on_reset_under_lru() {
+    let server = Server::start_with(&["--maxmemory", "330", "--maxmemory-policy", "allkeys-lru"]);
+    let mut client = Client::new(&server);
+    let value = vec![b'r'; 100];
+
+    assert_eq!(client.call(&[b"CLIENT", b"NO-TOUCH", b"ON"]), ok());
+    assert_eq!(client.call(&[b"SET", b"a", &value]), ok());
+    assert_eq!(client.call(&[b"SET", b"b", &value]), ok());
+    assert_eq!(client.call(&[b"RESET"]), Reply::Simple(b"RESET".to_vec()));
+
+    // After RESET, reading a updates its recency so b becomes the LRU victim.
+    assert_eq!(client.call(&[b"GET", b"a"]), bulk(&value));
+    assert_eq!(client.call(&[b"SET", b"c", &value]), ok());
+    assert_eq!(client.call(&[b"GET", b"b"]), Reply::Bulk(None));
+    assert_eq!(client.call(&[b"GET", b"a"]), bulk(&value));
+}
+
+#[test]
+fn client_no_touch_works_inside_multi_and_keeps_writes_ttl_and_watch_intact() {
+    let server = Server::start_with(&["--maxmemory", "330", "--maxmemory-policy", "allkeys-lru"]);
+    let mut client = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    let value = vec![b'w'; 100];
+
+    assert_eq!(client.call(&[b"SET", b"a", &value]), ok());
+    assert_eq!(client.call(&[b"SET", b"b", &value]), ok());
+
+    // Queue CLIENT NO-TOUCH ON inside MULTI before reading a.
+    assert_eq!(client.call(&[b"MULTI"]), ok());
+    assert_eq!(client.call(&[b"CLIENT", b"NO-TOUCH", b"ON"]), queued());
+    assert_eq!(client.call(&[b"GET", b"a"]), queued());
+    assert_eq!(client.call(&[b"EXEC"]), array(vec![ok(), bulk(&value)]));
+
+    // Refresh b on watcher, then evict: a is still oldest.
+    assert_eq!(watcher.call(&[b"GET", b"b"]), bulk(&value));
+    assert_eq!(watcher.call(&[b"SET", b"c", &value]), ok());
+    assert_eq!(watcher.call(&[b"GET", b"a"]), Reply::Bulk(None));
+
+    // Writes, TTL, and WATCH still work normally while NO-TOUCH is ON.
+    assert_eq!(watcher.call(&[b"WATCH", b"b"]), ok());
+    assert_eq!(client.call(&[b"SET", b"b", b"updated", b"EX", b"60"]), ok());
+    assert!(matches!(client.call(&[b"TTL", b"b"]), Reply::Integer(t) if t > 0));
+    assert_eq!(watcher.call(&[b"MULTI"]), ok());
+    assert_eq!(watcher.call(&[b"SET", b"b", b"stale"]), queued());
+    assert_eq!(watcher.call(&[b"EXEC"]), Reply::Array(None));
+    assert_eq!(client.call(&[b"GET", b"b"]), bulk(b"updated"));
+
+    assert_eq!(client.call(&[b"CLIENT", b"NO-TOUCH", b"OFF"]), ok());
+}
