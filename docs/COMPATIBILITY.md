@@ -342,11 +342,15 @@ an allkeys policy is selected; recency and frequency are not persisted.
 LRU and LRM use exact in-memory order; LFU uses a simplified frequency counter
 with minute-based decay. Redis uses sampled eviction and a different LFU
 algorithm. Random policies pick from a shuffled candidate order, and
-`volatile-ttl` picks the earliest expiry. Memory accounting scans the dataset;
-bounded writes under noeviction and volatile policies copy it for rollback.
-These paths need further performance work. `INFO memory` reports the logical
-estimate as `used_memory` and `reru_estimated_dataset_bytes`; `INFO stats`
-reports `evicted_keys`. Additional supported fields are described below.
+`volatile-ttl` picks the earliest expiry. Memory accounting updates the bytes
+for changed entries and excludes keys whose TTL has elapsed. Removing an
+accounted entry subtracts its last charged size without rescanning its value.
+The per-key size cache and its bookkeeping are outside the logical estimate.
+Bounded writes under noeviction and volatile policies still copy the dataset for
+rollback, except for the `SET` admission check under noeviction. `INFO memory`
+reports the logical estimate as `used_memory` and
+`reru_estimated_dataset_bytes`; `INFO stats` reports `evicted_keys`. Additional
+supported fields are described below.
 `CONFIG GET/SET` supports the two memory settings, `maxclients`, and
 `timeout`; runtime changes are not saved to a config file. `timeout` is an
 unsigned number of seconds, defaults to `0` (disabled), and applies to

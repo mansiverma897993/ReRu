@@ -535,7 +535,7 @@ fn put_value(
         Value::String(value) => put_string(out, value)?,
         Value::List(items) => {
             put_length(out, items.len());
-            for item in items {
+            for item in items.iter() {
                 put_string(out, item)?;
             }
         }

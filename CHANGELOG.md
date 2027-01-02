@@ -12,6 +12,11 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- `INFO memory`, eviction, and maxmemory admission use an incremental estimate
+  of live dataset bytes. Growing `SET` under `noeviction` checks the budget
+  without scanning unrelated entries.
+- Removing a previously accounted large value reuses its charged size, so
+  `UNLINK` does not rescan the value while holding the command lock.
 - Nonblocking stream reads no longer probe the client socket; blocking XREAD
   checks for disconnects outside the command gate and dataset lock.
 - `UNLINK`, `FLUSHDB ASYNC`, and `FLUSHALL ASYNC` free large values on a

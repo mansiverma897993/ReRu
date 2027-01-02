@@ -37,7 +37,7 @@ thread per connection. See [Project status](../README.md#project-status).
 ```rust
 enum Value {
     String(Vec<u8>),
-    List(VecDeque<Vec<u8>>),
+    List(list_ops::List),
     Stream(streams::Stream),
     Hash(collections::HashValue),
     Set(HashSet<Vec<u8>>),
@@ -47,8 +47,8 @@ enum Value {
 }
 ```
 
-Lists use `VecDeque`, so `LPUSH` and `LPOP` are O(1) at both ends instead of
-copying the whole list.
+Lists use a `VecDeque` and count payload bytes as members change. A push or pop
+at either end updates the estimate in constant time per member.
 
 ```rust
 struct Entry {
@@ -200,8 +200,18 @@ batches. Reads also prune expired hash fields and check key `expires_at` lazily.
 `--maxmemory`, applies the configured policy. The estimate is not process RSS;
 allocator overhead and connection buffers are excluded. `noeviction` returns an
 error instead of deleting keys. Under `noeviction`, `SET` checks its projected
-growth before mutation. Growing writes still calculate the dataset estimate;
-same-size and shrinking `SET` updates skip that scan.
+growth before mutation. `Dataset` charges inserted and replaced values using the
+same per-entry estimate as `MEMORY USAGE`. Edits through mutable references
+are grouped by key until the next memory query, which charges their final
+values. Small dirty-key allocations are reused, while large ones are released
+after reconciliation or dataset replacement. Enabling a limit settles prior
+edits. A deadline-ordered index of byte totals excludes expired keys before
+physical deletion. Snapshot loading rebuilds these totals, and replica deltas
+update them after persistence succeeds.
+The existing snapshot rollback still copies the dataset for staged writes.
+
+Run `cargo bench --bench core -- bounded_set_growth` to compare the same growing
+`SET` with zero and 10,000 unrelated keys under `noeviction`.
 
 ## Concurrency rules
 

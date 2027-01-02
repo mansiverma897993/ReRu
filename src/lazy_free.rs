@@ -128,7 +128,7 @@ impl<T: Send + 'static> Worker<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{handle_client, protocol, test_store, Deadline, Store};
+    use crate::{eviction, execute_checked, handle_client, protocol, test_store, Deadline, Store};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc::{Receiver, Sender};
@@ -274,6 +274,49 @@ mod tests {
                 drop(release);
                 at_hook.recv_timeout(LIMIT).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn unlink_after_info_does_not_reestimate_the_set() {
+        for maxmemory in [0, 1 << 30] {
+            let store = test_store(maxmemory, LazyFree::start());
+            let members = (0..250_000u32)
+                .map(|number| number.to_be_bytes().to_vec())
+                .collect();
+            {
+                let mut entries = store.entries.lock().unwrap();
+                entries.get_or_insert_with(b"large".to_vec(), || Entry {
+                    value: Value::Set(members),
+                    expires_at: None,
+                });
+                entries.insert(
+                    b"keep".to_vec(),
+                    Entry {
+                        value: Value::String(b"value".to_vec()),
+                        expires_at: None,
+                    },
+                );
+            }
+            let info = vec![b"INFO".to_vec(), b"memory".to_vec()];
+            let unlink = vec![b"UNLINK".to_vec(), b"large".to_vec()];
+            let before_info = eviction::entry_estimates();
+            let report = execute_checked(&info, &store, false);
+            assert_eq!(eviction::entry_estimates(), before_info + 1);
+            assert!(String::from_utf8(report)
+                .unwrap()
+                .contains("used_memory:5000142\r\n"));
+
+            let before_unlink = eviction::entry_estimates();
+            {
+                let _gate = store.lazy_free.lock_gate(&store.command_gate);
+                assert_eq!(execute_checked(&unlink, &store, false), b":1\r\n");
+            }
+            assert_eq!(eviction::entry_estimates(), before_unlink);
+            let report = execute_checked(&info, &store, false);
+            assert!(String::from_utf8(report)
+                .unwrap()
+                .contains("used_memory:73\r\n"));
         }
     }
 

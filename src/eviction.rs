@@ -188,8 +188,8 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     if wanted(b"memory") {
         let settings = store.eviction.settings();
-        let entries = store.entries.lock().unwrap();
-        let used = dataset_bytes(&entries);
+        let mut entries = store.entries.lock().unwrap();
+        let used = entries.logical_bytes_at(Instant::now());
         let retained_keys = entries.len();
         drop(entries);
         report.push_str(&format!(
@@ -496,6 +496,15 @@ impl Eviction {
 
     pub fn update(&self, settings: Settings, store: &Store) {
         *self.settings.lock().unwrap() = settings;
+        if settings.maxmemory != 0 {
+            // Settle earlier edits while configuring the limit, so the next
+            // bounded write pays only for changes since it was enabled.
+            store
+                .entries
+                .lock()
+                .unwrap()
+                .logical_bytes_at(Instant::now());
+        }
         self.evict(store);
     }
 
@@ -693,11 +702,11 @@ impl Eviction {
         let mut entries = store.entries.lock().unwrap();
         let mut accesses = self.accesses.lock().unwrap();
         accesses.retain(|key, _| entries.contains_key(key));
-        let mut used = dataset_bytes(&entries);
+        let now = Instant::now();
+        let mut used = entries.logical_bytes_at(now);
         if used <= settings.maxmemory {
             return true;
         }
-        let now = Instant::now();
         let random = RandomState::new();
         let mut candidates: Vec<_> = entries
             .iter()
@@ -760,10 +769,22 @@ impl Eviction {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENTRY_ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn entry_estimates() -> usize {
+    ENTRY_ESTIMATES.with(std::cell::Cell::get)
+}
+
 pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
+    #[cfg(test)]
+    ENTRY_ESTIMATES.with(|count| count.set(count.get() + 1));
     let content = match &entry.value {
         Value::String(bytes) => bytes.len(),
-        Value::List(items) => items.iter().map(|item| item.len() + 16).sum(),
+        Value::List(items) => items.estimated_bytes(),
         Value::Stream(stream) => {
             stream
                 .entries
@@ -803,10 +824,7 @@ pub(crate) fn oom() -> Vec<u8> {
     b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec()
 }
 
-pub fn dataset_bytes(entries: &HashMap<Vec<u8>, Entry>) -> usize {
-    dataset_bytes_at(entries, Instant::now())
-}
-
+#[cfg(test)]
 pub(crate) fn dataset_bytes_at(entries: &HashMap<Vec<u8>, Entry>, now: Instant) -> usize {
     entries
         .iter()

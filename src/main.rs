@@ -47,7 +47,7 @@ use waiters::{Interest, Waiter};
 #[derive(Clone)]
 enum Value {
     String(Vec<u8>),
-    List(VecDeque<Vec<u8>>),
+    List(list_ops::List),
     Stream(streams::Stream),
     Hash(collections::HashValue),
     Set(HashSet<Vec<u8>>),
@@ -460,14 +460,20 @@ fn run_checked(command: &[Vec<u8>], store: &Store, execute: impl FnOnce() -> Vec
         return response;
     }
 
-    let before = (!lazy_free::defers(command)).then(|| store.entries.lock().unwrap().clone());
-    let before_bytes = before
-        .as_ref()
-        .map(|entries| eviction::dataset_bytes(entries));
+    let (before_bytes, before) = (!lazy_free::defers(command))
+        .then(|| {
+            let mut entries = store.entries.lock().unwrap();
+            (entries.logical_bytes_at(Instant::now()), entries.clone())
+        })
+        .unzip();
     *store.staged_keys.lock().unwrap() = Some(HashSet::new());
     let response = execute();
     record_write(store, command, &response);
-    let after_bytes = eviction::dataset_bytes(&store.entries.lock().unwrap());
+    let after_bytes = store
+        .entries
+        .lock()
+        .unwrap()
+        .logical_bytes_at(Instant::now());
     let failed = response.starts_with(b"-");
     let overflow = !failed
         && if importing && settings.policy.is_allkeys() {
@@ -628,25 +634,19 @@ fn serve_replica(
 
 fn remove_expired(store: &mut Dataset, key: &[u8]) {
     let now = Instant::now();
-    if store
-        .get(key)
-        .is_some_and(|entry| entry.expires_at.is_some_and(|expiry| now >= expiry.at))
-    {
+    let Some(entry) = store.get(key) else { return };
+    if entry.expires_at.is_some_and(|expiry| now >= expiry.at) {
         store.remove(key);
         store.mark_expired(key);
-    } else if let Some(Entry {
-        value: Value::Hash(hash),
-        ..
-    }) = store.get_mut(key)
+    } else if matches!(&entry.value, Value::Hash(hash) if hash.next_deadline().is_some_and(|at| at <= now))
     {
-        if hash.prune(now) > 0 {
-            if store
-                .get(key)
-                .is_some_and(|entry| matches!(&entry.value, Value::Hash(hash) if hash.is_empty()))
-            {
-                store.remove(key);
+        if let Value::Hash(hash) = &mut store.get_mut(key).unwrap().value {
+            if hash.prune(now) > 0 {
+                if hash.is_empty() {
+                    store.remove(key);
+                }
+                store.mark_expired(key);
             }
-            store.mark_expired(key);
         }
     }
 }
