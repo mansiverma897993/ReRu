@@ -85,7 +85,7 @@ authentication settings, and the pub/sub hub.
 | `lib.rs` | Library root; exports `protocol` for out-of-tree tooling such as `fuzz/` |
 | `protocol.rs` | RESP2 reader and reply writers; size and argument limits |
 | `connection.rs` | `HELLO`, `SELECT`, `CLIENT`, `RESET`, per-socket metadata |
-| `command_stats.rs` | Lock-free per-command counters and latency histograms for `INFO commandstats`, `INFO latencystats`, and `LATENCY HISTOGRAM` |
+| `command_stats.rs` | Lock-free per-command counters and latency histograms for `INFO commandstats`, `INFO latencystats`, and `LATENCY HISTOGRAM`, plus error reply counts for `INFO errorstats` |
 | `lazy_free.rs` | Background thread and bounded queue that free values removed by `UNLINK` and `ASYNC` flushes |
 | `latency.rs` | Command latency threshold, per-second spike samples, and `LATENCY` inspection/reset commands |
 | `cache.rs` | String and cache commands, conditional writes, expiry on access |

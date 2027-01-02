@@ -2059,7 +2059,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             Err(_) if client.killed() => break,
             Err(error) => {
                 let reason = protocol::error_reason(&error);
-                let _ = subscription.write(format!("-ERR Protocol error: {reason}\r\n").as_bytes());
+                let reply = format!("-ERR Protocol error: {reason}\r\n");
+                store.command_stats.count_error(reply.as_bytes());
+                let _ = subscription.write(reply.as_bytes());
                 break;
             }
         };
@@ -2088,21 +2090,23 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             && !command[0].eq_ignore_ascii_case(b"HELLO")
             && !command[0].eq_ignore_ascii_case(b"RESET")
         {
+            let reply = b"-NOAUTH Authentication required.\r\n";
             store.command_stats.reject(&command);
+            store.command_stats.count_error(reply);
             if reply_enabled {
-                subscription.write(b"-NOAUTH Authentication required.\r\n")?;
+                subscription.write(reply)?;
             }
             continue;
         }
         let mut started = Instant::now();
         if command[0].eq_ignore_ascii_case(b"RESET") {
             if command.len() != 1 {
+                let reply = protocol::error("wrong number of arguments for 'reset' command");
                 store.command_stats.reject(&command);
+                store.command_stats.count_error(&reply);
                 transaction_error |= transaction.is_some();
                 if reply_enabled {
-                    subscription.write(&protocol::error(
-                        "wrong number of arguments for 'reset' command",
-                    ))?;
+                    subscription.write(&reply)?;
                 }
                 continue;
             }
@@ -2130,9 +2134,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         }
         if command[0].eq_ignore_ascii_case(b"REPLSYNC") && !store.read_only() {
             if command.len() != 1 {
-                stream.write_all(&protocol::error(
-                    "wrong number of arguments for 'replsync' command",
-                ))?;
+                let reply = protocol::error("wrong number of arguments for 'replsync' command");
+                store.command_stats.count_error(&reply);
+                stream.write_all(&reply)?;
                 continue;
             }
             return serve_replica(stream, &store, &client);
@@ -2156,6 +2160,8 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             // The change writes its own reply; a missing channel is its only error.
             if command_table::violates_declared_arity(&command) {
                 store.command_stats.reject(&command);
+                // `change` writes this error itself.
+                store.command_stats.count_error(b"-ERR");
                 subscription.change(&command)?;
             } else {
                 subscription.change(&command)?;
@@ -2194,15 +2200,15 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
                 let reason = format!(
                     "Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
                 );
-                if name == "exec" {
-                    if reply_enabled {
-                        subscription.write(
-                            format!("-EXECABORT Transaction discarded because of: {reason}\r\n")
-                                .as_bytes(),
-                        )?;
-                    }
-                } else if reply_enabled {
-                    subscription.write(&protocol::error(&reason))?;
+                let reply = if name == "exec" {
+                    format!("-EXECABORT Transaction discarded because of: {reason}\r\n")
+                        .into_bytes()
+                } else {
+                    protocol::error(&reason)
+                };
+                store.command_stats.count_error(&reply);
+                if reply_enabled {
+                    subscription.write(&reply)?;
                 }
             }
             continue;
@@ -2548,6 +2554,7 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             store.command_stats.record(&command, &response, elapsed);
         } else if response.starts_with(b"-") {
             store.command_stats.reject(&command);
+            store.command_stats.count_error(&response);
         }
         store.latency.record(latency_started);
         if store.slowlog.over_threshold(slowlog_started) {

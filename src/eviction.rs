@@ -165,7 +165,7 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     };
     let mut report = String::new();
     // Redis emits server, clients, memory, persistence, stats, commandstats,
-    // latencystats, then keyspace.
+    // errorstats, latencystats, then keyspace.
     if wanted(b"server") {
         let uptime = store.started_at.elapsed().as_secs();
         let mode = if store.cluster.is_some() {
@@ -219,6 +219,10 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     }
     if opted_in(b"commandstats") {
         report.push_str(&store.command_stats.info());
+    }
+    if wanted(b"errorstats") {
+        end_section(&mut report);
+        report.push_str(&store.command_stats.error_info());
     }
     if opted_in(b"latencystats") {
         end_section(&mut report);

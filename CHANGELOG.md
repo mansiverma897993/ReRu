@@ -8,6 +8,12 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `INFO errorstats` counts error replies by their prefix, including errors
+  inside `EXEC` and errors sent before dispatch such as `NOAUTH`. The section
+  is part of the default report, and `CONFIG RESETSTAT` clears it (#262).
+
 ### Fixed
 
 - A disconnected client can no longer take data when a large pipeline hides
