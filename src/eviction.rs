@@ -791,6 +791,7 @@ pub(crate) fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
             .sum(),
         Value::VectorSet(set) => set.estimated_bytes(),
         Value::Array(array) => array.estimated_bytes(),
+        Value::JsonDocument(document) => document.estimated_bytes(),
     };
     entry_bytes_with_content(key, content)
 }

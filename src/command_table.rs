@@ -130,6 +130,9 @@ const COMMANDS: &[&str] = &[
     "incrby",
     "incrbyfloat",
     "info",
+    "json.del",
+    "json.get",
+    "json.set",
     "keys",
     "lastsave",
     "latency|help",
@@ -316,6 +319,8 @@ fn metadata(name: &str) -> Metadata {
         "cluster|getkeysinslot" => 4,
         "cluster|setslot" => -4,
         "asking" => 1,
+        "json.del" | "json.get" => -2,
+        "json.set" => -4,
         "migrate" => -6,
         "command|count" | "client|help" | "client|getname" | "client|id" | "client|info"
         | "echo" | "select" | "latency|latest" | "get" | "getdel" | "incr" | "decr" | "strlen"
