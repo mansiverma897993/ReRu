@@ -40,7 +40,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waiters::{Interest, Waiter};
@@ -111,7 +112,7 @@ struct SharedStore {
     aof_rewrite: aof::Rewrite,
     auth: auth::Settings,
     rdb: rdb::Persistence,
-    replicas: Mutex<Vec<SyncSender<Arc<[u8]>>>>,
+    replicas: Mutex<Vec<replication::Downstream>>,
     role: replication::Role,
     watched_keys: Mutex<HashMap<Vec<u8>, WatchRegistration>>,
     pending_keys: Mutex<HashSet<Vec<u8>>>,
@@ -533,16 +534,20 @@ pub(crate) fn publish_replica_delta(store: &Store, changed_keys: &[Vec<u8>]) -> 
     if changed_keys.is_empty() {
         return Ok(());
     }
+
     let mut replicas = store.replicas.lock().unwrap();
+
     if replicas.is_empty() {
         return Ok(());
     }
+
     let bytes = persistence::encode_changes(&store.entries.lock().unwrap(), changed_keys)
         .and_then(|bytes| replication::encode(&bytes, Some(changed_keys)));
+
     match bytes {
         Ok(bytes) => {
             let update: Arc<[u8]> = bytes.into();
-            replicas.retain(|sender| sender.try_send(Arc::clone(&update)).is_ok());
+            replicas.retain(|replica| replica.sender.try_send(Arc::clone(&update)).is_ok());
             Ok(())
         }
         Err(error) => {
@@ -598,12 +603,15 @@ fn serve_replica(
     mut stream: TcpStream,
     store: &Store,
     client: &clients::Registration<'_>,
+    listening_port: u16,
 ) -> io::Result<()> {
     // Replica frames are written with a single write_all, so give the link a
     // generous timeout instead of the short client reply timeout.
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let (sender, receiver) = mpsc::sync_channel::<Arc<[u8]>>(8);
-    let initial = {
+    let ip = stream.peer_addr()?.ip();
+    let online = Arc::new(AtomicBool::new(false));
+    let (initial, attached) = {
         let _gate = store.command_gate.lock().unwrap();
         if client.killed() {
             return Ok(());
@@ -615,11 +623,23 @@ fn serve_replica(
         let snapshot = persistence::encode(&store.entries.lock().unwrap())?;
         let bytes = replication::encode(&snapshot, None)?;
         client.mark_replica();
-        store.replicas.lock().unwrap().push(sender);
-        bytes
+        store
+            .replicas
+            .lock()
+            .unwrap()
+            .push(replication::Downstream {
+                sender,
+                ip,
+                port: listening_port,
+                online: Arc::clone(&online),
+            });
+        (bytes, replication::Attached::new(&store.replicas, online))
     };
     write_snapshot_frame(&mut stream, &initial)?;
+    attached.set_online();
     let probe = client.disconnect_probe()?;
+    let _blocking = probe.begin_block();
+
     while !client.killed() {
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(snapshot) => write_snapshot_frame(&mut stream, &snapshot)?,
@@ -1350,6 +1370,9 @@ fn execute_command(
     }
     if command[0].eq_ignore_ascii_case(b"REPLICAOF") {
         return replication::replicaof(command, store);
+    }
+    if command[0].eq_ignore_ascii_case(b"ROLE") {
+        return replication::role(command, store);
     }
     store.eviction.touch(command, store);
     if command[0].eq_ignore_ascii_case(b"INFO") {
@@ -2136,13 +2159,22 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
             continue;
         }
         if command[0].eq_ignore_ascii_case(b"REPLSYNC") && !store.read_only() {
-            if command.len() != 1 {
+            if command.len() > 2 {
                 stream.write_all(&protocol::error(
                     "wrong number of arguments for 'replsync' command",
                 ))?;
                 continue;
             }
-            return serve_replica(stream, &store, &client);
+            // Replicas from before `ROLE` existed send no port.
+            let port = match command.get(1) {
+                None => Some(0),
+                Some(port) => protocol::parse_int(port).and_then(|port| u16::try_from(port).ok()),
+            };
+            let Some(port) = port else {
+                stream.write_all(&protocol::error("Invalid replica port"))?;
+                continue;
+            };
+            return serve_replica(stream, &store, &client, port);
         }
         if command[0].eq_ignore_ascii_case(b"QUIT") {
             store
@@ -2957,8 +2989,16 @@ mod aof_rewrite_regression_tests {
         ));
         let store = make_store(&path);
         let (sender, receiver) = mpsc::sync_channel(1);
-        store.replicas.lock().unwrap().push(sender);
-
+        store
+            .replicas
+            .lock()
+            .unwrap()
+            .push(replication::Downstream {
+                sender,
+                ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 0,
+                online: Arc::new(AtomicBool::new(false)),
+            });
         publish_replica_delta(&store, &[]).unwrap();
 
         assert!(matches!(

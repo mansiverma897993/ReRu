@@ -27,8 +27,8 @@ tests; it does not certify complete compatibility with Redis.
 | Connection close | `QUIT` | Ignores extra arguments, replies OK, and closes the connection |
 | Authentication | `AUTH`, `ACL WHOAMI` | Startup-configured password for the default user, connection-local authentication and authenticated ReRu replication |
 | Configuration | [`CONFIG HELP`](https://redis.io/docs/latest/commands/config-help/), `CONFIG GET`, `CONFIG SET`, [`CONFIG RESETSTAT`](https://redis.io/docs/latest/commands/config-resetstat/) | Runtime `maxmemory`, `maxmemory-policy`, `maxclients`, `latency-monitor-threshold`, `slowlog-log-slower-than`, and `slowlog-max-len`; GET also reports AOF enabled/fsync mode, configured RDB dir/dbfilename, actual bound address through `bind`, and actual bound port through `port` (including OS-assigned ephemeral ports); `bind` and `port` are read-only at runtime; RESETSTAT clears counters exposed by INFO and leaves the slowlog intact |
-| Observability | [`LATENCY HELP`](https://redis.io/docs/latest/commands/latency-help/), [`SLOWLOG HELP`](https://redis.io/docs/latest/commands/slowlog-help/), `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/), [`LATENCY HISTOGRAM`](https://redis.io/docs/latest/commands/latency-histogram/), [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), [`SLOWLOG LEN`](https://redis.io/docs/latest/commands/slowlog-len/), [`SLOWLOG RESET`](https://redis.io/docs/latest/commands/slowlog-reset/) | Partial `server`, `memory`, `stats`, `clients`, `persistence`, `commandstats`, `latencystats`, and `keyspace` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases (`INFO keyspace` reports `db0` with `keys`, `expires`, `avg_ttl`, and `subexpiry`); only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command. `LATENCY HISTOGRAM` does not use that monitor: it is always on and counts queued commands one by one. The slowlog records the newest commands first, keeps at most `slowlog-max-len` entries, treats a negative `slowlog-log-slower-than` as disabled, and truncates entries to 32 arguments and 128 bytes per argument; `SLOWLOG GET` defaults to 10 entries and accepts `-1` for all. Blocking commands are not added to the slowlog and queued commands are not logged individually |
-| Replication | [`REPLICAOF`](https://redis.io/docs/latest/commands/replicaof/) | Runtime promotion and retargeting between ReRu servers; see [Persistence and replication](#persistence-and-replication) |
+| Observability | [`LATENCY HELP`](https://redis.io/docs/latest/commands/latency-help/), [`SLOWLOG HELP`](https://redis.io/docs/latest/commands/slowlog-help/), `INFO`, [`LATENCY LATEST`](https://redis.io/docs/latest/commands/latency-latest/), [`LATENCY HISTORY`](https://redis.io/docs/latest/commands/latency-history/), [`LATENCY RESET`](https://redis.io/docs/latest/commands/latency-reset/), [`LATENCY HISTOGRAM`](https://redis.io/docs/latest/commands/latency-histogram/), [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), [`SLOWLOG LEN`](https://redis.io/docs/latest/commands/slowlog-len/), [`SLOWLOG RESET`](https://redis.io/docs/latest/commands/slowlog-reset/) | Partial `server`, `memory`, `stats`, `clients`, `persistence`, `replication`, `commandstats`, `latencystats`, and `keyspace` INFO sections, which accept multiple sections and the `all`, `everything`, and `default` aliases (`INFO keyspace` reports `db0` with `keys`, `expires`, `avg_ttl`, and `subexpiry`); only the `command` latency event is implemented, blocking commands are excluded so wait time is not counted, same-second spikes merge by maximum, up to 160 recent samples are retained, and `LATENCY` commands are not monitored. Commands queued in `MULTI` are not timed individually; `EXEC` is measured as one command. `LATENCY HISTOGRAM` does not use that monitor: it is always on and counts queued commands one by one. The slowlog records the newest commands first, keeps at most `slowlog-max-len` entries, treats a negative `slowlog-log-slower-than` as disabled, and truncates entries to 32 arguments and 128 bytes per argument; `SLOWLOG GET` defaults to 10 entries and accepts `-1` for all. Blocking commands are not added to the slowlog and queued commands are not logged individually |
+| Replication | [`REPLICAOF`](https://redis.io/docs/latest/commands/replicaof/), [`ROLE`](https://redis.io/docs/latest/commands/role/) | Runtime promotion and retargeting between ReRu servers, and role reporting without offsets; see [Persistence and replication](#persistence-and-replication) |
 | Server time | `TIME` | Epoch seconds and microseconds as RESP2 bulk strings |
 | Persistence | `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, `RESTORE`, `BGREWRITEAOF` | Initial Redis RDB interoperability; supported values, key and hash field expiry, checksums, REPLACE/ABSTTL; manual single-file AOF compaction |
 | Command introspection | [`COMMAND`](https://redis.io/docs/latest/commands/command/), `COMMAND COUNT`, `COMMAND INFO` | Lists ReRu's implemented command metadata, counts entries, or looks up names |
@@ -58,7 +58,8 @@ arrays of simple strings with ReRu's supported stream syntax.
 
 ReRu lists **291 commands and subcommands**. Of these, **280 match (61%)** the
 459 entries in the pinned Redis 8.10.2 command JSON inventory. This reference
-inventory excludes the eight vector commands and the three JSON module commands. This measures command names.
+inventory excludes the eight vector commands and the three JSON module commands.
+This measures command names.
 Run
 `powershell -File scripts/command_coverage.ps1 -RedisSource PATH_TO_REDIS_8_10_2`
 from the repository root to reproduce the count. Many options and error cases
@@ -663,10 +664,10 @@ subcommand arity errors name the command or `parent|subcommand`, and unknown
 subcommands are reported. A few stream keyword comparisons remain exact rather
 than C-string (`XADD`/`XTRIM`/`XGROUP`/`XAUTOCLAIM` options with a NUL suffix),
 `XAUTOCLAIM`'s start ID, `XGROUP SETID`, and `XREAD` IDs do not accept `+`/`-`,
-and `ENTRIESREAD` uses the generic integer error and its reporting differs from
-Redis. `XREAD`, `XREADGROUP`, and
-`XTRIM` return the argument-count error only below their declared arity, and bad
-options return `ERR syntax error`, as covered by `tests/arity_and_syntax.rs`.
+`ENTRIESREAD` uses the generic integer error and its reporting differs from Redis.
+`XREAD`, `XREADGROUP`, and `XTRIM` return the argument-count error only below
+their declared arity, and bad options return `ERR syntax error`, as covered by
+`tests/arity_and_syntax.rs`.
 `XAUTOCLAIM` implements bounded scanning
 (10 x COUNT), a COUNT shared by claims and deleted pending entries, JUSTID, the
 Redis 7 deleted-ID reply, and registers its consumer even when it claims
@@ -838,8 +839,47 @@ Differences from Redis 8.10.2:
 - Redis supports chained replicas. It also disconnects them when the role
   changes, but lets them resync while the server is still a replica.
 - Redis accepts AOF with replication, and any bytes as a host name.
-- `SLAVEOF`, `REPLICAOF` inside scripts and `INFO replication` are not
-  implemented.
+- `SLAVEOF` and `REPLICAOF` inside scripts are not implemented.
+
+### Role reporting (`ROLE` and `INFO replication`)
+
+[`ROLE`](https://redis.io/docs/latest/commands/role/) and the `replication`
+section of [`INFO`](https://redis.io/docs/latest/commands/info/) read the same
+state. The section is part of the default report.
+
+| Server | `INFO replication` fields |
+| --- | --- |
+| Primary | `role:master`, `connected_slaves`, and `slaveN:ip=,port=,state=` for each replica |
+| Replica | `role:slave`, `master_host`, `master_port`, `master_link_status` (`up` or `down`), `connected_slaves:0` |
+
+| Server | `ROLE` reply |
+| --- | --- |
+| Primary | `master`, `0`, and `[ip, port, "0"]` for each online replica |
+| Replica | `slave`, host, port, link state, offset |
+
+- **Offsets.** ReRu does not use PSYNC and keeps no replication offset. `ROLE`
+  needs a value in those positions, so it sends `0`, or `-1` while a replica's
+  link is not `connected`. Do not use them to measure lag or compare replicas.
+- **Left out of `INFO`.** Offsets, `lag`, replication IDs, the backlog fields,
+  failover state, `master_last_io_seconds_ago`, `master_sync_in_progress`,
+  replica priority and read-only fields.
+- **Link state.** `connect` (waiting to retry), `connecting`, `sync` (waiting
+  for the full sync), or `connected`. `master_link_status` is `up` only when
+  `connected`.
+- **Replica state.** `send_bulk` while the full sync is being written, then
+  `online`. It does not show that the replica has applied the data. `ROLE`
+  lists only online replicas.
+- **Leaving the list.** A replica is removed when its link closes, falls too far
+  behind, or the primary becomes a replica.
+- **Silent failures.** There are no replication heartbeats. A peer that
+  disappears without closing the connection, as in a network partition, can
+  still be reported as connected.
+- **Port.** A replica sends its listening port in `REPLSYNC <port>`. A replica
+  from an earlier ReRu build sends none and is listed with port `0`. A primary
+  from an earlier build refuses the new handshake, so upgrade primaries first.
+  The address is the one the primary sees, and the port is the one the replica
+  listens on, which may not be reachable through NAT or a container port map.
+- **Host names.** Control characters in `master_host` are shown as `?`.
 
 ### AOF compaction
 
@@ -906,8 +946,8 @@ and `\n` with spaces, both directly and at queue time inside `MULTI`.
 `HELLO` and `HELLO 2` return a RESP2 properties array containing ReRu's actual
 name/version, protocol 2, stable connection ID, standalone mode, a `role` token
 of `master` on a primary or `replica` on a read-only replica, and an empty
-modules list. Redis keeps `slave` only in `INFO replication`, which ReRu does
-not implement yet. AUTH default password and SETNAME options are
+modules list. `ROLE` and `INFO replication` use `slave`,
+as Redis does. AUTH default password and SETNAME options are
 supported. All options are validated before authentication/name changes; failed
 credentials preserve an existing authenticated session. `HELLO 3` returns NOPROTO
 without changing authentication or the protocol. RESP3 remains unimplemented.

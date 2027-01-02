@@ -185,6 +185,7 @@ const COMMANDS: &[&str] = &[
     "renamenx",
     "replicaof",
     "restore",
+    "role",
     "rpop",
     "rpoplpush",
     "rpush",
@@ -399,6 +400,7 @@ fn metadata(name: &str) -> Metadata {
         "getbit" => 3,
         "llen" => 2,
         "replicaof" => 3,
+        "role" => 1,
         _ => crate::arrays::arity(name.as_bytes())
             .unwrap_or_else(|| panic!("missing command arity metadata: {name}")),
     };
@@ -413,14 +415,14 @@ fn metadata(name: &str) -> Metadata {
         | "client|unblock" | "config" | "config|get" | "config|resetstat" | "config|set"
         | "discard" | "dbsize" | "echo" | "exec" | "flushall" | "flushdb" | "hello" | "info"
         | "keys" | "lastsave" | "multi" | "object" | "ping" | "pubsub" | "punsubscribe"
-        | "psubscribe" | "publish" | "quit" | "randomkey" | "replicaof" | "reset" | "save"
-        | "scan" | "select" | "subscribe" | "time" | "unwatch" | "unsubscribe" | "xread"
-        | "xreadgroup" | "latency" | "latency|history" | "latency|latest" | "latency|reset"
-        | "slowlog" | "slowlog|get" | "slowlog|len" | "slowlog|reset" | "xgroup" | "xinfo"
-        | "lmpop" | "blmpop" | "zmpop" | "bzmpop" | "sintercard" | "sunioncard" | "sdiffcard"
-        | "zintercard" | "zdiff" | "zinter" | "zunion" | "memory" | "config|help"
-        | "pubsub|help" | "xgroup|help" | "xinfo|help" | "slowlog|help" | "latency|help"
-        | "latency|histogram" => (0, 0, 0),
+        | "psubscribe" | "publish" | "quit" | "randomkey" | "replicaof" | "reset" | "role"
+        | "save" | "scan" | "select" | "subscribe" | "time" | "unwatch" | "unsubscribe"
+        | "xread" | "xreadgroup" | "latency" | "latency|history" | "latency|latest"
+        | "latency|reset" | "slowlog" | "slowlog|get" | "slowlog|len" | "slowlog|reset"
+        | "xgroup" | "xinfo" | "lmpop" | "blmpop" | "zmpop" | "bzmpop" | "sintercard"
+        | "sunioncard" | "sdiffcard" | "zintercard" | "zdiff" | "zinter" | "zunion" | "memory"
+        | "config|help" | "pubsub|help" | "xgroup|help" | "xinfo|help" | "slowlog|help"
+        | "latency|help" | "latency|histogram" => (0, 0, 0),
         "copy" | "rename" | "renamenx" | "smove" | "lmove" | "lmovem" | "blmove" | "rpoplpush"
         | "brpoplpush" | "zrangestore" | "lcs" => (1, 2, 1),
         "geosearchstore" => (1, 2, 1),

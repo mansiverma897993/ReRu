@@ -164,8 +164,8 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
         })
     };
     let mut report = String::new();
-    // Redis emits server, clients, memory, persistence, stats, commandstats,
-    // latencystats, then keyspace.
+    // Redis emits server, clients, memory, persistence, stats, replication,
+    // commandstats, latencystats, then keyspace.
     if wanted(b"server") {
         let uptime = store.started_at.elapsed().as_secs();
         let mode = if store.cluster.is_some() {
@@ -216,6 +216,10 @@ pub fn info(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
             store.expiry.active_expired_keys()
         ));
         report.push_str(&store.clients.stats());
+    }
+    if wanted(b"replication") {
+        end_section(&mut report);
+        report.push_str(&crate::replication::info(store));
     }
     if opted_in(b"commandstats") {
         report.push_str(&store.command_stats.info());

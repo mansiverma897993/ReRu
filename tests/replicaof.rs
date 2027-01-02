@@ -90,9 +90,14 @@ impl FakePrimary {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
-        let mut handshake = [0; REPLSYNC.len()];
-        stream.read_exact(&mut handshake).unwrap();
-        assert_eq!(handshake, REPLSYNC);
+        // `REPLSYNC <port>`: five lines, of which the last is the port.
+        let mut handshake = Vec::new();
+        while handshake.iter().filter(|byte| **byte == b'\n').count() < 5 {
+            let mut byte = [0; 1];
+            stream.read_exact(&mut byte).unwrap();
+            handshake.push(byte[0]);
+        }
+        assert!(handshake.starts_with(b"*2\r\n$8\r\nREPLSYNC\r\n"));
         stream
     }
 

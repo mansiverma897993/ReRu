@@ -2,8 +2,10 @@
 use crate::{persistence, protocol, Entry, Store};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Mutex, MutexGuard};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"RERUREP2";
@@ -31,9 +33,70 @@ pub struct Upstream {
     pub port: u16,
 }
 
+/// Where a replica's link to its primary stands, named as in `ROLE`.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum LinkState {
+    /// Waiting to dial, also after a link was lost.
+    #[default]
+    Connect,
+    Connecting,
+    /// The handshake is sent and the full sync is not installed yet.
+    Sync,
+    Connected,
+}
+
+impl LinkState {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Connecting => "connecting",
+            Self::Sync => "sync",
+            Self::Connected => "connected",
+        }
+    }
+}
+
+/// A replica attached to this primary. The list of these both feeds the
+/// replicas and answers `ROLE` and `INFO replication`.
+pub struct Downstream {
+    pub sender: SyncSender<Arc<[u8]>>,
+    pub ip: IpAddr,
+    /// The replica's listening port, or 0 if its handshake did not send one.
+    pub port: u16,
+    /// Set once the full sync has been written to the link.
+    pub online: Arc<AtomicBool>,
+}
+
+/// Removes a replica from the list when its link ends, however it ends.
+/// Without this, an idle primary would list it until the next write failed.
+pub struct Attached<'a> {
+    replicas: &'a Mutex<Vec<Downstream>>,
+    online: Arc<AtomicBool>,
+}
+
+impl<'a> Attached<'a> {
+    pub fn new(replicas: &'a Mutex<Vec<Downstream>>, online: Arc<AtomicBool>) -> Self {
+        Self { replicas, online }
+    }
+
+    pub fn set_online(&self) {
+        self.online.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        self.replicas
+            .lock()
+            .unwrap()
+            .retain(|replica| !Arc::ptr_eq(&replica.online, &self.online));
+    }
+}
+
 #[derive(Default)]
 struct State {
     upstream: Option<Upstream>,
+    link: LinkState,
     generation: u64,
     demotions: u64,
 }
@@ -76,6 +139,102 @@ impl Role {
     pub fn is_current(&self, generation: u64) -> bool {
         self.state().generation == generation
     }
+
+    /// Ignored from a retired follower, so it cannot describe the new link.
+    fn set_link(&self, generation: u64, link: LinkState) {
+        let mut state = self.state();
+        if state.generation == generation {
+            state.link = link;
+        }
+    }
+
+    /// The primary being followed and the state of the link to it, read
+    /// together so that a report never mixes two targets.
+    fn following(&self) -> Option<(Upstream, LinkState)> {
+        let state = self.state();
+        state
+            .upstream
+            .clone()
+            .map(|upstream| (upstream, state.link))
+    }
+}
+
+/// `ROLE`. ReRu keeps no replication offset, so the offset fields Redis
+/// requires are 0, or -1 while a replica's link is not connected.
+pub fn role(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
+    if command.len() != 1 {
+        return protocol::error("wrong number of arguments for 'role' command");
+    }
+    if let Some((upstream, link)) = store.role.following() {
+        let offset = if link == LinkState::Connected { 0 } else { -1 };
+        let mut reply = b"*5\r\n".to_vec();
+        reply.extend(protocol::bulk(b"slave"));
+        reply.extend(protocol::bulk(upstream.host.as_bytes()));
+        reply.extend(format!(":{}\r\n", upstream.port).into_bytes());
+        reply.extend(protocol::bulk(link.name().as_bytes()));
+        reply.extend(format!(":{offset}\r\n").into_bytes());
+        return reply;
+    }
+    // As in Redis, a replica still receiving its full sync is not listed here.
+    let replicas: Vec<_> = store
+        .replicas
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|replica| replica.online.load(Ordering::Acquire))
+        .map(|replica| {
+            protocol::array(&[
+                replica.ip.to_string().into_bytes(),
+                replica.port.to_string().into_bytes(),
+                b"0".to_vec(),
+            ])
+        })
+        .collect();
+    let mut reply = b"*3\r\n".to_vec();
+    reply.extend(protocol::bulk(b"master"));
+    reply.extend(b":0\r\n");
+    reply.extend(format!("*{}\r\n", replicas.len()).into_bytes());
+    reply.extend(replicas.concat());
+    reply
+}
+
+/// The `INFO replication` section. Offsets, lag and replication IDs are left
+/// out: they describe PSYNC, which ReRu does not use.
+pub fn info(store: &Store) -> String {
+    let mut section = String::from("# Replication\r\n");
+    if let Some((upstream, link)) = store.role.following() {
+        // The host is whatever REPLICAOF was given; it must not start a line.
+        let host = upstream.host.replace(char::is_control, "?");
+        let status = if link == LinkState::Connected {
+            "up"
+        } else {
+            "down"
+        };
+        // ReRu has no chained replication, so a replica has no replicas.
+        section.push_str(&format!(
+            "role:slave\r\nmaster_host:{host}\r\nmaster_port:{}\r\nmaster_link_status:{status}\r\nconnected_slaves:0\r\n",
+            upstream.port
+        ));
+    } else {
+        let replicas = store.replicas.lock().unwrap();
+        section.push_str(&format!(
+            "role:master\r\nconnected_slaves:{}\r\n",
+            replicas.len()
+        ));
+        for (index, replica) in replicas.iter().enumerate() {
+            let state = if replica.online.load(Ordering::Acquire) {
+                "online"
+            } else {
+                "send_bulk"
+            };
+            section.push_str(&format!(
+                "slave{index}:ip={},port={},state={state}\r\n",
+                replica.ip, replica.port
+            ));
+        }
+    }
+    section.push_str("\r\n");
+    section
 }
 
 /// Makes the server follow `upstream`, or a primary again for `None`, and
@@ -106,6 +265,7 @@ pub fn set_upstream(store: &Store, upstream: Option<Upstream>) -> io::Result<()>
             state.demotions = state.demotions.wrapping_add(1);
         }
         state.upstream = upstream;
+        state.link = LinkState::Connect;
     }
     let is_replica = store.role.is_replica();
     if !was_replica && is_replica {
@@ -209,6 +369,7 @@ fn connect(upstream: &Upstream) -> io::Result<TcpStream> {
 
 /// One connection to the primary: handshake, full sync, then updates.
 fn sync(upstream: &Upstream, generation: u64, store: &Store) -> io::Result<()> {
+    store.role.set_link(generation, LinkState::Connecting);
     let stream = connect(upstream)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(LINK_POLL))?;
@@ -237,7 +398,12 @@ fn sync(upstream: &Upstream, generation: u64, store: &Store) -> io::Result<()> {
     if !store.role.is_current(generation) {
         return Ok(());
     }
-    link.stream.write_all(b"*1\r\n$8\r\nREPLSYNC\r\n")?;
+    // The primary cannot see this server's listening port on the link itself.
+    link.stream.write_all(&protocol::array(&[
+        b"REPLSYNC".to_vec(),
+        store.bound_address.port().to_string().into_bytes(),
+    ]))?;
+    store.role.set_link(generation, LinkState::Sync);
     let mut synced = false;
     loop {
         let mut length = [0; 8];
@@ -280,6 +446,7 @@ pub(crate) fn apply(
                 item.revision = item.revision.wrapping_add(1);
             }
             *synced = true;
+            store.role.set_link(generation, LinkState::Connected);
         }
         Update::Delta {
             changed_keys,
@@ -308,7 +475,9 @@ pub(crate) fn apply(
 /// Keeps the link to one primary up until the role moves on.
 fn follow(upstream: &Upstream, generation: u64, store: &Store) {
     while store.role.is_current(generation) {
-        if let Err(error) = sync(upstream, generation, store) {
+        let result = sync(upstream, generation, store);
+        store.role.set_link(generation, LinkState::Connect);
+        if let Err(error) = result {
             if store.role.is_current(generation) {
                 eprintln!(
                     "replica link {}:{}: {error}",

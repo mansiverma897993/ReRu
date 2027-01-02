@@ -24,6 +24,8 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- The replica handshake is now `REPLSYNC <port>`, so a primary can report each
+  replica's listening port. Upgrade primaries before replicas.
 - Nonblocking stream reads no longer probe the client socket; blocking XREAD
   checks for disconnects outside the command gate and dataset lock.
 - `UNLINK`, `FLUSHDB ASYNC`, and `FLUSHALL ASYNC` free large values on a
@@ -47,6 +49,9 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- Added `ROLE` and the `INFO replication` section, which report a server's role,
+  its primary and link status, and its connected replicas. ReRu keeps no
+  replication offsets.
 - Added `SLOWLOG HELP` and `LATENCY HELP` for supported diagnostic subcommands.
 - Added `CLUSTER COUNTKEYSINSLOT` and `CLUSTER GETKEYSINSLOT`, so an operator can
   list a slot's keys in batches during manual resharding. Expired keys are not
@@ -219,7 +224,7 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 - Malformed frames reply `-ERR Protocol error: <reason>` before closing, and
   empty `*0`/`*-1` frames are ignored like Redis.
 - `HELLO` reports `replica` on a read-only replica, matching Redis's HELLO role
-  field. `INFO` still has no replication section.
+  field. `INFO replication` reports replication information.
 - `PFADD`, `PFCOUNT`, and `PFMERGE` use the generic WRONGTYPE error for non-string
   keys; a string with a bad sketch header keeps the HyperLogLog-specific text.
 - `QUIT` ignores extra arguments, replies `+OK`, and closes the connection.
