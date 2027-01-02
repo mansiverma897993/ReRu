@@ -234,6 +234,9 @@ const COMMANDS: &[&str] = &[
     "vdim",
     "vemb",
     "vgetattr",
+    "vinfo",
+    "vismember",
+    "vrandmember",
     "vrem",
     "vsetattr",
     "vsim",
@@ -319,8 +322,9 @@ fn metadata(name: &str) -> Metadata {
         | "hgetall" | "hlen" | "hkeys" | "hvals" | "scard" | "smembers" | "type" | "ttl"
         | "pttl" | "persist" | "dump" | "xlen" | "zcard" | "expiretime" | "pexpiretime"
         | "keys" => 2,
-        "vcard" | "vdim" => 2,
-        "vrem" | "vgetattr" => 3,
+        "vcard" | "vdim" | "vinfo" => 2,
+        "vrem" | "vgetattr" | "vismember" => 3,
+        "vrandmember" => -2,
         "vsetattr" => 4,
         "vemb" => -3,
         "vadd" => -5,

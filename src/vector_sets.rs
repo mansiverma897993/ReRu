@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Redis vector-set milestone: bounded FP32/Q8 storage and exact linear search.
 use crate::{invalidate_watch, mark_modified, protocol, remove_expired, Entry, Store, Value};
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
 
 pub const MAX_DIMENSIONS: usize = 65_536;
 
@@ -140,6 +141,66 @@ fn invalid_vector() -> Vec<u8> {
     protocol::error("invalid vector specification")
 }
 
+/// VRANDMEMBER's count, if one was given.
+fn random_count(command: &[Vec<u8>]) -> Result<Option<i64>, Vec<u8>> {
+    let Some(bytes) = command.get(2) else {
+        return Ok(None);
+    };
+    match protocol::parse_int(bytes).filter(|n| n.to_string().as_bytes() == bytes) {
+        Some(i64::MIN) => Err(protocol::error("COUNT value is out of range")),
+        Some(count) => Ok(Some(count)),
+        None => Err(protocol::error("COUNT value is not an integer")),
+    }
+}
+
+fn random_members(set: Option<&VectorSet>, count: Option<i64>) -> Vec<u8> {
+    let Some(set) = set else {
+        return match count {
+            None => b"$-1\r\n".to_vec(),
+            Some(_) => b"*0\r\n".to_vec(),
+        };
+    };
+    let random = RandomState::new();
+    let mut members: Vec<&Vec<u8>> = set.members.keys().collect();
+    let pick = |i: u64| members[(random.hash_one(i) % members.len() as u64) as usize];
+    let Some(count) = count else {
+        return protocol::bulk(pick(0));
+    };
+    if count < 0 {
+        // Same cap as SRANDMEMBER and HRANDFIELD, as the count sizes the reply.
+        if count.unsigned_abs() > 1_000_000 {
+            return protocol::error("count exceeds ReRu limit");
+        }
+        let picked: Vec<Vec<u8>> = (0..count.unsigned_abs()).map(|i| pick(i).clone()).collect();
+        return protocol::array(&picked);
+    }
+    members.sort_by_cached_key(|member| random.hash_one(member));
+    let picked: Vec<Vec<u8>> = members
+        .into_iter()
+        .take(usize::try_from(count).unwrap_or(usize::MAX))
+        .cloned()
+        .collect();
+    protocol::array(&picked)
+}
+
+fn info(set: &VectorSet) -> Vec<u8> {
+    let quantization = match set.quantization {
+        Quantization::Q8 => "int8",
+        Quantization::F32 => "f32",
+    };
+    let attributes = set
+        .members
+        .values()
+        .filter(|vector| !vector.attribute.is_empty())
+        .count();
+    format!(
+        "*8\r\n+quant-type\r\n+{quantization}\r\n+vector-dim\r\n:{}\r\n+size\r\n:{}\r\n+attributes-count\r\n:{attributes}\r\n",
+        set.dimensions,
+        set.members.len()
+    )
+    .into_bytes()
+}
+
 fn parse_vector(command: &[Vec<u8>], start: usize) -> Result<(Vec<f32>, usize), Vec<u8>> {
     let Some(mode) = command.get(start) else {
         return Err(invalid_vector());
@@ -192,11 +253,19 @@ pub fn valid_arity(command: &[Vec<u8>]) -> Option<bool> {
     let name = &command[0];
     if name.eq_ignore_ascii_case(b"VADD") {
         Some(command.len() >= 5)
-    } else if name.eq_ignore_ascii_case(b"VCARD") || name.eq_ignore_ascii_case(b"VDIM") {
+    } else if name.eq_ignore_ascii_case(b"VRANDMEMBER") {
+        Some(command.len() == 2 || command.len() == 3)
+    } else if name.eq_ignore_ascii_case(b"VCARD")
+        || name.eq_ignore_ascii_case(b"VDIM")
+        || name.eq_ignore_ascii_case(b"VINFO")
+    {
         Some(command.len() == 2)
     } else if name.eq_ignore_ascii_case(b"VEMB") {
         Some(command.len() == 3 || command.len() == 4)
-    } else if name.eq_ignore_ascii_case(b"VREM") || name.eq_ignore_ascii_case(b"VGETATTR") {
+    } else if name.eq_ignore_ascii_case(b"VREM")
+        || name.eq_ignore_ascii_case(b"VGETATTR")
+        || name.eq_ignore_ascii_case(b"VISMEMBER")
+    {
         Some(command.len() == 3)
     } else if name.eq_ignore_ascii_case(b"VSETATTR") {
         Some(command.len() == 4)
@@ -222,6 +291,17 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         )));
     }
     let key = &command[1];
+    let mut count = None;
+    if command[0].eq_ignore_ascii_case(b"VRANDMEMBER") {
+        count = match random_count(command) {
+            Ok(count) => count,
+            Err(error) => return Some(error),
+        };
+        // Redis answers a zero count before it looks at the key.
+        if count == Some(0) {
+            return Some(b"*0\r\n".to_vec());
+        }
+    }
     let mut entries = store.entries.lock().unwrap();
     remove_expired(&mut entries, key);
     let set = match entries.get(key).map(|entry| &entry.value) {
@@ -289,6 +369,14 @@ pub fn execute(command: &[Vec<u8>], store: &Store) -> Option<Vec<u8>> {
         integer(usize::from(added))
     } else if command[0].eq_ignore_ascii_case(b"VCARD") {
         integer(set.map_or(0, |set| set.members.len()))
+    } else if command[0].eq_ignore_ascii_case(b"VINFO") {
+        set.map_or_else(|| b"*-1\r\n".to_vec(), info)
+    } else if command[0].eq_ignore_ascii_case(b"VISMEMBER") {
+        integer(usize::from(
+            set.is_some_and(|set| set.members.contains_key(&command[2])),
+        ))
+    } else if command[0].eq_ignore_ascii_case(b"VRANDMEMBER") {
+        random_members(set, count)
     } else if command[0].eq_ignore_ascii_case(b"VDIM") {
         match set {
             Some(set) => integer(set.dimensions),

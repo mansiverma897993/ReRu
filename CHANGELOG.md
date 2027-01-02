@@ -8,6 +8,12 @@ Because ReRu is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `VINFO`, `VISMEMBER` and `VRANDMEMBER` for vector sets. `VINFO` reports only
+  `quant-type`, `vector-dim`, `size` and `attributes-count`, as ReRu has no HNSW
+  graph.
+
 ## [0.1.0-alpha.3] - 2027-01-01
 
 ### Changed
