@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"RERUSNP1";
 const MAX_SNAPSHOT: usize = 512 * 1024 * 1024;
+const JSON_TAG: u8 = 13;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid ReRu snapshot")
@@ -48,8 +49,12 @@ pub(crate) fn read_u64(cursor: &mut Cursor<&[u8]>) -> io::Result<u64> {
 }
 
 pub(crate) fn read_bytes(cursor: &mut Cursor<&[u8]>) -> io::Result<Vec<u8>> {
+    read_bytes_with_limit(cursor, MAX_SNAPSHOT)
+}
+
+fn read_bytes_with_limit(cursor: &mut Cursor<&[u8]>, limit: usize) -> io::Result<Vec<u8>> {
     let len = usize::try_from(read_u64(cursor)?).map_err(|_| invalid())?;
-    if len > MAX_SNAPSHOT
+    if len > limit
         || len
             > cursor
                 .get_ref()
@@ -166,6 +171,10 @@ fn encode_entries<'a>(
                     put_u64(&mut output, index);
                     put_bytes(&mut output, value)?;
                 }
+            }
+            Value::JsonDocument(document) => {
+                output.push(JSON_TAG);
+                put_bytes(&mut output, document.bytes())?;
             }
             Value::VectorSet(set) => {
                 let with_attributes = set.has_attributes();
@@ -359,6 +368,12 @@ pub fn decode(bytes: &[u8]) -> io::Result<HashMap<Vec<u8>, Entry>> {
                 }
                 Value::Array(array)
             }
+            JSON_TAG => {
+                let bytes = read_bytes_with_limit(&mut cursor, crate::json_documents::MAX_BYTES)?;
+                let document =
+                    crate::json_documents::Document::parse(&bytes).map_err(|_| invalid())?;
+                Value::JsonDocument(document)
+            }
             10 | 12 => {
                 let dimensions = usize::try_from(read_u64(&mut cursor)?).map_err(|_| invalid())?;
                 if !(1..=crate::vector_sets::MAX_DIMENSIONS).contains(&dimensions) {
@@ -478,6 +493,28 @@ pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_snapshot_rejects_invalid_documents_and_oversized_lengths() {
+        let mut frame = MAGIC.to_vec();
+        put_u64(&mut frame, 1);
+        put_bytes(&mut frame, b"json").unwrap();
+        put_u64(&mut frame, u64::MAX);
+        frame.push(JSON_TAG);
+
+        let mut malformed = frame.clone();
+        put_bytes(&mut malformed, b"[").unwrap();
+        assert_eq!(
+            decode(&malformed).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        put_u64(&mut frame, crate::json_documents::MAX_BYTES as u64 + 1);
+        assert_eq!(
+            decode(&frame).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     fn collection_snapshot(kind: u8, count: u64, values: &[&[u8]]) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();

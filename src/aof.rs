@@ -563,6 +563,9 @@ fn append_value(output: &mut Vec<u8>, key: &[u8], entry: &Entry) -> io::Result<(
             }
             command(output, &[b"ARSEEK", key, array.next.to_string().as_bytes()]);
         }
+        Value::JsonDocument(document) => {
+            command(output, &[b"JSON.SET", key, b"$", document.bytes()]);
+        }
         Value::VectorSet(set) => {
             let mut members: Vec<_> = set.members.iter().collect();
             members.sort_by_key(|(member, _)| *member);

@@ -45,6 +45,7 @@ enum Value {
     SortedSet(sorted_sets::SortedSet),
     VectorSet(vector_sets::VectorSet),
     Array(arrays::SparseArray),
+    JsonDocument(json_documents::Document),
 }
 ```
 
@@ -96,6 +97,7 @@ authentication settings, and the pub/sub hub.
 | `sort.rs` | `SORT` and `SORT_RO`, which sort a copy without the command gate |
 | `vector_sets.rs` | Q8/FP32 vector storage, member attributes and exact `VSIM ... TRUTH` search |
 | `arrays.rs` | Sparse indexed byte strings, cursor/ring insertion, ranges, predicates and aggregates |
+| `json_documents.rs` | Bounded root JSON parsing, compact documents, and root command replies |
 | `bitmaps.rs` | Bit operations and `BITFIELD` |
 | `streams.rs` | Stream storage, IDs, ranges, trimming, entry replies |
 | `stream_groups.rs` | Consumer groups, pending entries, claiming, `XINFO` |
@@ -173,6 +175,19 @@ inputs, infinities, cancellation and nonzero subnormals. Numeric strings must
 be shorter than Redis's 5120-byte conversion limit. This bounds parsing work
 and keeps aggregate replies independent of the host C floating-point ABI,
 without adding a runtime dependency.
+
+JSON documents store immutable, compact UTF-8 in shared reference-counted
+bytes. Root writes validate and normalize input before replacing the value,
+retaining the existing entry deadline. The memory estimate charges the
+document bytes plus 16 bytes for shared allocation metadata and the usual
+key-entry charge. Key copies and maxmemory rollback can share document bytes.
+
+ReRu snapshot tag 13 stores a length-prefixed JSON document. Decode checks the
+document length before allocating and validates JSON using the same parser.
+Replication and Cluster migration share the snapshot codec. AOF emits one
+root `JSON.SET` followed by the key expiry when present. Older ReRu builds
+reject snapshots containing tag 13. Redis RDB module encoding remains outside
+the supported subset.
 
 `save_and_publish` is the single write-out point:
 

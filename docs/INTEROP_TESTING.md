@@ -17,8 +17,10 @@ Some integration tests compare exact RESP replies with a real Redis. They are
 skipped unless `RERU_REDIS_REFERENCE_PORT` is set.
 
 ```sh
-# Start a dedicated reference server (not on your normal port).
-redis-server --port 6391 --save '' --appendonly no --daemonize yes
+# Start the pinned reference with the JSON module, on a dedicated loopback port.
+docker run --rm -d --name reru-reference -p 127.0.0.1:6391:6379 \
+  redis:8.10.2 redis-server --save '' --appendonly no
+docker exec reru-reference redis-cli COMMAND INFO JSON.SET
 
 RERU_REDIS_REFERENCE_PORT=6391 cargo test
 
@@ -37,6 +39,10 @@ Remove-Item Env:RERU_REDIS_REFERENCE_PORT
 ```
 
 Use a dedicated instance. The tests write keys and may flush databases.
+The full reference suite requires Redis 8.10.2 with ReJSON enabled. To run just
+the JSON comparisons, use `RERU_REDIS_REFERENCE_PORT=6391 cargo test --locked
+--test json_documents`. Stop the container when finished with
+`docker stop reru-reference`.
 
 On Apple silicon, `array_numeric_*` and
 `representative_resp2_sequences_match_a_real_redis_server` fail. Redis computes

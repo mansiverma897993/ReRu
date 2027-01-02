@@ -283,6 +283,10 @@ impl<'a> Decoder<'a> {
                 }
                 hash_with_deadlines(fields)
             }
+            6 | 7 => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RDB module values, including JSON, are not supported yet",
+            )),
             28 => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "RDB arrays are not supported yet",
@@ -526,6 +530,7 @@ fn put_value(
         Value::Stream(_) => return Err(invalid("RDB streams are not supported yet")),
         Value::VectorSet(_) => return Err(invalid("RDB vector sets are not supported yet")),
         Value::Array(_) => return Err(invalid("RDB arrays are not supported yet")),
+        Value::JsonDocument(_) => return Err(invalid("RDB JSON documents are not supported yet")),
     };
     out.push(kind);
     if let Some(key) = key {
@@ -581,7 +586,7 @@ fn put_value(
         }
         Value::Stream(_) => unreachable!(),
         Value::VectorSet(_) => unreachable!(),
-        Value::Array(_) => unreachable!(),
+        Value::Array(_) | Value::JsonDocument(_) => unreachable!(),
     }
     Ok(version)
 }
@@ -908,6 +913,14 @@ fn save(command: &[Vec<u8>], store: &Store) -> Vec<u8> {
     {
         store.rdb.saving.store(false, Ordering::Release);
         return protocol::error("RDB arrays are not supported yet");
+    }
+    let now = Instant::now();
+    if entries
+        .values()
+        .any(|entry| entry.is_live_at(now) && matches!(&entry.value, Value::JsonDocument(_)))
+    {
+        store.rdb.saving.store(false, Ordering::Release);
+        return protocol::error("RDB JSON documents are not supported yet");
     }
     let owned = store.clone();
     let write = move || {

@@ -62,6 +62,7 @@ fn kind(value: &Value) -> &'static [u8] {
         Value::SortedSet(_) => b"zset",
         Value::VectorSet(_) => b"vectorset",
         Value::Array(_) => b"array",
+        Value::JsonDocument(_) => b"ReJSON-RL",
     }
 }
 
@@ -187,6 +188,7 @@ fn encoding(value: &Value) -> &'static [u8] {
         Value::Stream(_) => b"stream",
         Value::VectorSet(_) => b"vectorset",
         Value::Array(_) => b"array",
+        Value::JsonDocument(_) => b"raw",
     }
 }
 
