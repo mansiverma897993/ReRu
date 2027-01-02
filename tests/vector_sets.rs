@@ -845,6 +845,7 @@ fn vinfo_vismember_and_vrandmember_match_redis() {
     assert!(all.contains(&member));
     assert_eq!(c.call(&[b"vrandmember", b"v", b"0"]), array(vec![]));
     let mut two = members(c.call(&[b"VRANDMEMBER", b"v", b"2"]));
+    assert_eq!(two.len(), 2);
     two.sort();
     two.dedup();
     assert_eq!(two.len(), 2);

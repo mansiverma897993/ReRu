@@ -174,12 +174,13 @@ fn random_members(set: Option<&VectorSet>, count: Option<i64>) -> Vec<u8> {
         let picked: Vec<Vec<u8>> = (0..count.unsigned_abs()).map(|i| pick(i).clone()).collect();
         return protocol::array(&picked);
     }
-    members.sort_by_cached_key(|member| random.hash_one(member));
-    let picked: Vec<Vec<u8>> = members
-        .into_iter()
-        .take(usize::try_from(count).unwrap_or(usize::MAX))
-        .cloned()
-        .collect();
+    // Partial Fisher-Yates: shuffle only as many members as are returned.
+    let wanted = usize::try_from(count).map_or(members.len(), |n| n.min(members.len()));
+    for i in 0..wanted {
+        let left = (members.len() - i) as u64;
+        members.swap(i, i + (random.hash_one(i) % left) as usize);
+    }
+    let picked: Vec<Vec<u8>> = members[..wanted].iter().map(|m| (*m).clone()).collect();
     protocol::array(&picked)
 }
 
